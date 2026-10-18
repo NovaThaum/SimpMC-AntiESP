@@ -1,6 +1,6 @@
 # SimpMC-AntiESP
 
-作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.7-SNAPSHOT`。
+作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.8-SNAPSHOT`。
 
 ## 防护行为
 
@@ -11,7 +11,7 @@
 - 普通玩家的水平边界为 `min(Paper 每玩家视距, 发送视距, 客户端上报视距) × 16` 格，随视距变化更新，不用高度差缩短范围。服务器自己的实体跟踪范围、垂直跟踪设置和区块发送状态仍然生效；客户端实体距离滑块不通过协议单独上报，无法读取。
 - 可选 Citizens 适配在主线程读取 NPC 状态；普通 NPC 的显隐/距离交给 Citizens 管理，不当作真人玩家做墙体剔除。隐身和旁观规则仍强制执行；`packet` NPC 恢复时使用 Citizens 自己的跟踪器，并尊重它的玩家过滤。
 - 兼容 ajLeaderboards + DecentHolograms 与 SimpMC-BedWars 的悬浮字：真实或纯发包 `TextDisplay`、`ItemDisplay`、`BlockDisplay` 正常同步；DecentHolograms 的纯发包盔甲架仅在其公开 API 能确认实体 ID 属于全息图时放行。BedWars 现有资源点使用真实隐形、无重力 marker 盔甲架；只对带可见名称或头盔物品的展示架作例外，空白隐形架仍隐藏。创建后补上名称或物品也会恢复显示。
-- 通过 Paper 实体跟踪及 PacketEvents 双层过滤，拦截目标的生成、移动、旋转、传送、装备、元数据、属性、效果、声音和动画；处理乘客、牵引、拾取、伤害来源等引用。旁观/隐身玩家的信息条目也过滤。
+- 通过 Paper 实体跟踪及 PacketEvents 双层过滤，拦截目标的生成、移动、旋转、传送、装备、元数据、属性、效果、声音和动画；处理乘客、牵引、拾取、伤害来源等引用。不单独过滤 Tab 玩家信息包。
 - 默认屏蔽定位栏 waypoint 包。
 - 对观察者不可见的单/多方块更新和方块实体更新暂缓发送，同一坐标合并到最新状态，暴露后恢复。区块卸载和换世界清除旧队列。合法放置/挖掘的本人坐标，以及主线程内近处经视线确认可见的更新，直接发送，不再无条件等待下一 tick。本人交互坐标记录在 300ms 内可覆盖方块状态和方块实体的连续反馈，限量 64 个坐标；混合多方块包仅拆出本人的坐标立即发送，其余仍需可见性检查，不让墙后其他观察者提前收到更新。
 - 借鉴 ESU 的事件驱动思路，隐藏积压在观察者眼睛位置或方块/区块变化前不反复做相同的射线检查；变化后重新扫描。方块/效果处理有每观察者每 tick 的可调目标耗时预算，瞬时效果保留处理份额。实体阶段仍先于这些工作。
@@ -22,7 +22,7 @@
 
 ## 安装与命令
 
-把 `SimpMC-AntiESP-1.0.7-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards 和 SimpMC-BedWars 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
+把 `SimpMC-AntiESP-1.0.8-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards 和 SimpMC-BedWars 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
 
 - `/antiesp status`（别名 `/sae status`）：查看隐藏关系、待同步坐标、拦截/恢复、即时放行和方块预算触顶计数；玩家执行时还显示自身服务器、发送、客户端和有效视距。另显示最近最多 200 tick 总耗时、实体阶段（含状态刷新）、方块/效果阶段的平均/P95/最大值，以及最近最多 200 次恢复调用耗时。
 - `/antiesp reload`：重载配置；容量调整对新连接生效。旁观/隐身保护持续启用。
@@ -54,7 +54,7 @@
 mvn -B -ntp verify
 ```
 
-输出 `target/SimpMC-AntiESP-1.0.7-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和测试依赖均不打包进本插件。
+输出 `target/SimpMC-AntiESP-1.0.8-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和测试依赖均不打包进本插件。
 
 本地单元测试和 Paper 实服协议测试见 [验证记录](docs/VALIDATION.md)。测试客户端检查收到的数据包，不替代真实游戏客户端的画面体验测试和多人负载测试。
 

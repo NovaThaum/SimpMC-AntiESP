@@ -133,33 +133,6 @@ final class PacketFilter extends PacketListenerAbstract {
       if (packetOnlyPresentation) s.presentationEntities.add(p.getEntityId());
       return false;
     }
-    if (t == PacketType.Play.Server.PLAYER_INFO_UPDATE) {
-      var p = new WrapperPlayServerPlayerInfoUpdate(e);
-      var entries =
-          p.getEntries().stream()
-              .filter(
-                  entry -> {
-                    UUID id2 = entry.getProfileId();
-                    if (viewer.equals(id2)) return true;
-                    EntityIndex.Info info = plugin.entities.byUuid.get(id2);
-                    boolean spectator =
-                        p.getActions()
-                                .contains(WrapperPlayServerPlayerInfoUpdate.Action.UPDATE_GAME_MODE)
-                            && entry.getGameMode()
-                                == com.github.retrooper.packetevents.protocol.player.GameMode
-                                    .SPECTATOR;
-                    boolean block = spectator || info != null && info.forcedHidden();
-                    if (block) s.suppressedSpawns.add(id2);
-                    return !block;
-                  })
-              .toList();
-      if (entries.isEmpty()) return true;
-      if (entries.size() != p.getEntries().size()) {
-        p.setEntries(entries);
-        e.markForReEncode(true);
-      }
-      return false;
-    }
     if (t == PacketType.Play.Server.ENTITY_RELATIVE_MOVE)
       id = new WrapperPlayServerEntityRelativeMove(e).getEntityId();
     else if (t == PacketType.Play.Server.ENTITY_RELATIVE_MOVE_AND_ROTATION)

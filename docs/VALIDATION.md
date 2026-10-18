@@ -1,5 +1,13 @@
 # 验证记录
 
+## 1.0.8-SNAPSHOT：保留 Tab 玩家信息包
+
+移除 PacketEvents 对 `PLAYER_INFO_UPDATE` 的过滤，源码编译通过。Tab 信息包不再由 AntiESP 单独过滤；Paper `hideEntity` 仍用于实体可见性控制，玩家实体被隐藏时可能连带影响观察者的 Tab 显示。
+
+本机构建环境为 Java 25.0.2。`mvn test` 完成编译后运行 36 项测试，其中 32 项通过，4 项因当前 Byte Buddy 1.15.11 不支持 Java 25 而在 Mockito mock 阶段报错；这些错误不是断言失败。`mvn -B -ntp -DskipTests package` 成功。
+
+交付文件：`artifacts/SimpMC-AntiESP-1.0.8-SNAPSHOT.jar`，SHA-256 `5437545AFCE31F255FD2AB94E9E39B5989D78EE8DA12C35095864FC2BFB56DC3`。已核对 JAR 内 `plugin.yml` 版本为 `1.0.8-SNAPSHOT`，Paper API 版本、PacketEvents 必需依赖及 Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 软依赖声明正确。
+
 ## 1.0.7：DecentHolograms 与 BedWars 资源点
 
 验证日期：2026-10-11。Java 21 下 `mvn -o -B -ntp clean verify` 通过，36 项单元测试通过。`EntityIndexTest` 覆盖可见名称、头盔物品、空白 marker 和非 marker 隐形盔甲架；`ViewerStateTest` 覆盖本人同坐标短窗口内连续反馈。
