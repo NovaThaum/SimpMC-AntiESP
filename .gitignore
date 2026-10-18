@@ -1,0 +1,8 @@
+/target/
+/upstream/
+/decompiled/
+/tools/
+/artifacts/
+/test-server/
+/.idea/
+*.iml

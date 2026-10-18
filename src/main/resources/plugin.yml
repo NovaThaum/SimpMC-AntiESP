@@ -1,0 +1,20 @@
+name: SimpMC-AntiESP
+version: '${project.version}'
+main: cn.simpmc.antiesp.AntiEspPlugin
+api-version: '1.21.11'
+author: SimpMC
+description: 登录即保护，阻止旁观和隐身实体同步，过滤玩家遮挡与方块更新
+depend: [packetevents]
+softdepend: [Citizens, DecentHolograms, ajLeaderboards, SimpMC-BedWars]
+commands:
+  antiesp:
+    description: SimpMC-AntiESP 管理
+    aliases: [sae]
+    usage: /antiesp <status|reload>
+    permission: simpmc.antiesp.admin
+permissions:
+  simpmc.antiesp.admin:
+    default: op
+  simpmc.antiesp.bypass:
+    description: 绕过普通玩家遮挡和方块更新过滤；不能绕过旁观或隐身实体保护（OP 默认不拥有）
+    default: false

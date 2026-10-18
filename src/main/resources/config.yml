@@ -1,0 +1,29 @@
+# 仅支持 Paper 1.21.11 + PacketEvents 2.14.0；修改后 /antiesp reload。
+config-version: 5
+# 登录即保护，无需命令。旁观和隐身实体始终对其他客户端隐藏，包括 OP/绕过权限。
+# 下列世界排除/绕过权限只影响普通玩家遮挡与方块更新过滤。
+excluded-worlds: []
+players:
+  enabled: true
+  # 全方向遮挡检测；隐藏目标每 tick 复查，以下间隔仅用于可见目标。
+  check-interval-ticks: 1
+  # 水平边界 = min(Paper 每玩家视距, 发送视距, 客户端上报视距) * 16。
+  # 高度差不缩短边界；实体还受服务器自身跟踪范围及区块发送状态限制。
+  # Citizens NPC 距离由 Citizens 管理；旁观/隐身保护仍强制执行。
+  # 只采样当前真实包围盒，不扩张、不按延迟或速度预测提前显示。
+  # 默认立即隐藏。大于零会额外泄露对应 tick 数的实时位置。
+  hide-delay-ticks: 0
+  # 定位栏能够泄露坐标，默认拦截所有 waypoint 包。
+  block-waypoints: true
+blocks:
+  enabled: true
+  # 对客户端持有的区块按视线过滤；不以距离扣留本来可见的变化。
+  # 不包含 AntiXray：初次区块的方块状态、调色板、方块实体 NBT 原样发送。
+  # 每个观察者每 tick 检查的待发送坐标数；越低恢复越慢。
+  checks-per-tick: 256
+  # 单个观察者每 tick 处理积压方块/效果的目标耗时上限（微秒）；
+  # 单次射线判断无法中断，实际耗时可能略高于此值。
+  max-work-micros-per-player: 1500
+  max-pending-per-player: 32768
+  # 挤压期间不放行隐藏数据，也不永久丢弃更新；超限断开该观察者重连恢复。
+  overload-message: '防透视同步队列超限，请重新连接服务器。'
