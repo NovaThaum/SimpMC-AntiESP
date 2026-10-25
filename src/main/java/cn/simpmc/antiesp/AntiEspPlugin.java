@@ -28,6 +28,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   final EntityIndex entities = new EntityIndex();
   private CitizensSupport citizens;
   private DecentHologramsSupport decentHolograms;
+  private SkinProtection skins;
   volatile Settings settings;
   private PacketFilter filter;
   private BukkitTask task;
@@ -48,6 +49,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     saveDefaultConfig();
     migrateConfig();
     settings = Settings.read(getConfig());
+    skins = new SkinProtection(this);
     entities.initialize();
     citizens = CitizensSupport.load(this);
     if (citizens != null) citizens.refresh();
@@ -95,6 +97,14 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       getConfig().set("blocks.max-work-micros-per-player", 1500);
       saveConfig();
     }
+    if (getConfig().getInt("config-version", 1) < 6) {
+      if (!getConfig().isSet("skins.fill-transparent"))
+        getConfig().set("skins.fill-transparent", true);
+      if (!getConfig().isSet("skins.mineskin-api-key"))
+        getConfig().set("skins.mineskin-api-key", "");
+      getConfig().set("config-version", 6);
+      saveConfig();
+    }
   }
 
   ViewerState connection(User user) {
@@ -134,6 +144,10 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
 
   boolean decentHologram(int entityId) {
     return decentHolograms != null && decentHolograms.contains(entityId);
+  }
+
+  SkinProtection skins() {
+    return skins;
   }
 
   @EventHandler(priority = EventPriority.LOWEST)
@@ -315,6 +329,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     entities.refresh();
     if (citizens != null) citizens.refresh();
     List<Player> online = List.copyOf(Bukkit.getOnlinePlayers());
+    if (skins != null && tick % 20 == 0) skins.pulse(online);
     List<Entity> forced = entities.forcedHidden();
     List<ViewerFrame> frames = new ArrayList<>(online.size());
     for (Player p : online) {
@@ -478,6 +493,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   @Override
   public void onDisable() {
     if (task != null) task.cancel();
+    if (skins != null) skins.close();
     if (filter != null) PacketEvents.getAPI().getEventManager().unregisterListener(filter);
     for (Player p : Bukkit.getOnlinePlayers()) {
       ViewerState s = viewers.get(p.getUniqueId());
@@ -515,6 +531,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       if (next.pendingLimit() != settings.pendingLimit())
         sender.sendMessage("队列容量修改对新连接生效；其他配置立即生效。");
       settings = next;
+      if (skins != null) skins.configure();
       sender.sendMessage("配置已重载。旁观/隐身实体保护持续启用。无 AntiXray。");
       return true;
     }
@@ -585,6 +602,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
             + " | 累计调用 "
             + recoveryTimes.snapshot().totalCount()
             + "；不含露出前检测等待、网络及客户端显示时间。");
+    if (skins != null) sender.sendMessage(skins.status());
     return true;
   }
 

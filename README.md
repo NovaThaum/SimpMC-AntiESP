@@ -1,6 +1,6 @@
 # SimpMC-AntiESP
 
-作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.8-SNAPSHOT`。
+作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.9-SNAPSHOT`。
 
 ## 防护行为
 
@@ -13,6 +13,7 @@
 - 兼容 ajLeaderboards + DecentHolograms 与 SimpMC-BedWars 的悬浮字：真实或纯发包 `TextDisplay`、`ItemDisplay`、`BlockDisplay` 正常同步；DecentHolograms 的纯发包盔甲架仅在其公开 API 能确认实体 ID 属于全息图时放行。BedWars 现有资源点使用真实隐形、无重力 marker 盔甲架；只对带可见名称或头盔物品的展示架作例外，空白隐形架仍隐藏。创建后补上名称或物品也会恢复显示。
 - 通过 Paper 实体跟踪及 PacketEvents 双层过滤，拦截目标的生成、移动、旋转、传送、装备、元数据、属性、效果、声音和动画；处理乘客、牵引、拾取、伤害来源等引用。不单独过滤 Tab 玩家信息包。
 - 默认屏蔽定位栏 waypoint 包。
+- 默认后台检查玩家皮肤，将身体基础层的透明/半透明像素填为不透明黑色，保留帽子、衣服、裤子外层及未使用区域的正常透明。支持 64×64、旧版 64×32 和细手臂模型；修复后使用 MineSkin 重新生成签名纹理。
 - 对观察者不可见的单/多方块更新和方块实体更新暂缓发送，同一坐标合并到最新状态，暴露后恢复。区块卸载和换世界清除旧队列。合法放置/挖掘的本人坐标，以及主线程内近处经视线确认可见的更新，直接发送，不再无条件等待下一 tick。本人交互坐标记录在 300ms 内可覆盖方块状态和方块实体的连续反馈，限量 64 个坐标；混合多方块包仅拆出本人的坐标立即发送，其余仍需可见性检查，不让墙后其他观察者提前收到更新。
 - 借鉴 ESU 的事件驱动思路，隐藏积压在观察者眼睛位置或方块/区块变化前不反复做相同的射线检查；变化后重新扫描。方块/效果处理有每观察者每 tick 的可调目标耗时预算，瞬时效果保留处理份额。实体阶段仍先于这些工作。
 - 方块动作、挖掘动画、坐标声音、粒子和世界效果经过可见性检查；瞬时效果过期丢弃，不会在数秒后补播。不再因为附近有隐身者而一并删除无关效果；带实体 ID 的声音仍按该实体过滤。
@@ -22,14 +23,25 @@
 
 ## 安装与命令
 
-把 `SimpMC-AntiESP-1.0.8-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards 和 SimpMC-BedWars 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
+把 `SimpMC-AntiESP-1.0.9-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和 SkinsRestorer 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
 
 - `/antiesp status`（别名 `/sae status`）：查看隐藏关系、待同步坐标、拦截/恢复、即时放行和方块预算触顶计数；玩家执行时还显示自身服务器、发送、客户端和有效视距。另显示最近最多 200 tick 总耗时、实体阶段（含状态刷新）、方块/效果阶段的平均/P95/最大值，以及最近最多 200 次恢复调用耗时。
+- 状态末行显示皮肤检查开关、后台任务与缓存占用、已检查/修复/失败计数及签名服务来源。
 - `/antiesp reload`：重载配置；容量调整对新连接生效。旁观/隐身保护持续启用。
 - `simpmc.antiesp.admin`：管理权限，默认 OP。
 - `simpmc.antiesp.bypass`：只绕过普通玩家遮挡和方块更新过滤，默认 false，OP 不自动获得。不能绕过旁观/隐身保护。
 
-旧配置升级为版本 5，移除先前的初始区块伪装选项、两个固定 `max-distance` 选项和 `players.bounds-expansion`；其他显式配置保留。新增 `blocks.max-work-micros-per-player`，默认 1500 微秒。已发送区块中的可见方块变化不再因超过 128 格而被扣留。
+旧配置升级为版本 6，保留已有显式设置并补充 `skins.fill-transparent`（默认 true）和 `skins.mineskin-api-key`（默认空）。更早版本已移除初始区块伪装、两个固定 `max-distance` 和 `players.bounds-expansion` 选项。
+
+## 透明皮肤与 SkinsRestorer
+
+皮肤每秒检查一次，首次登录或换肤需要后台下载与签名时间，期间保留原皮肤，不阻塞登录、主线程或发包线程。只接受 Mojang `textures.minecraft.net` 的纹理地址；单次响应最大 64 KiB，并在解码图片前验证尺寸。
+
+安装 **SkinsRestorer 15.x** 时，通过其公开 `SkinApplyEvent` 读取实际选择的皮肤；命中缓存直接替换事件属性，未命中则后台处理，之后通过 Paper profile API 刷新当前仍匹配的皮肤。不会写入 SkinsRestorer 的皮肤选择/数据库，不覆盖玩家随后更换的新皮肤。签名调用复用 SkinsRestorer 的 MineSkin API、密钥、限流与可见性配置。适配按 `15.12.6` 的公开 API 实现。
+
+未安装 SkinsRestorer 时直接请求 MineSkin v2；可在 `skins.mineskin-api-key` 填写自己的密钥。修复的 PNG 会提交给 MineSkin；直连请求使用 unlisted，复用 SkinsRestorer 时请按需设置它的 `api.mineskinSecretSkins`。没有透明基础像素的皮肤不提交签名。签名纹理必须整体替换，原纹理内的披风不保证保留；本功能不处理基岩版自定义/高分辨率皮肤和本地客户端自行替换的皮肤。
+
+只有一个后台工作线程；全服最多 64 个待处理纹理、256 个缓存条目，按纹理去重且不缓存 PNG/图片对象。成功缓存 24 小时，失败保留原皮肤并退避 5 分钟；满队列任务等待后续检查重试。缓存仅在内存中，停服清除。`skins.fill-transparent: false` 可关闭后续处理，但不会自动恢复已经替换的皮肤，可重新应用原皮肤。外部网络、额度、密钥或签名失败时仍可能保持透明皮肤，因此此功能不是无网络依赖的强制禁止透明皮肤策略。
 
 恢复调用耗时从本插件确认允许恢复开始，到 Paper/Citizens 恢复调用返回为止；不表示客户端已收到或渲染实体，也不包含露出到下一次检测之间的等待。最近 200 tick 在 20 TPS 时约为 10 秒，服务器卡顿时不是固定 10 秒。统计只在查询时排序。
 
@@ -54,7 +66,7 @@
 mvn -B -ntp verify
 ```
 
-输出 `target/SimpMC-AntiESP-1.0.8-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和测试依赖均不打包进本插件。
+输出 `target/SimpMC-AntiESP-1.0.9-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars、SkinsRestorer 和测试依赖均不打包进本插件。
 
 本地单元测试和 Paper 实服协议测试见 [验证记录](docs/VALIDATION.md)。测试客户端检查收到的数据包，不替代真实游戏客户端的画面体验测试和多人负载测试。
 

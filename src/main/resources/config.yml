@@ -1,8 +1,15 @@
 # 仅支持 Paper 1.21.11 + PacketEvents 2.14.0；修改后 /antiesp reload。
-config-version: 5
+config-version: 6
 # 登录即保护，无需命令。旁观和隐身实体始终对其他客户端隐藏，包括 OP/绕过权限。
 # 下列世界排除/绕过权限只影响普通玩家遮挡与方块更新过滤。
 excluded-worlds: []
+skins:
+  # 仅把身体基础层的透明/半透明像素填为不透明黑色；保留帽子、衣服外层透明。
+  # 后台检查 Mojang 纹理，修复后需 MineSkin 重新签名。首次处理有网络延迟。
+  fill-transparent: true
+  # 安装 SkinsRestorer 15.x 时使用其 MineSkin API 与密钥配置，此项不使用。
+  # 未安装时可在此填写自己的 MineSkin API key；服务限流/失败保留原皮肤。
+  mineskin-api-key: ''
 players:
   enabled: true
   # 全方向遮挡检测；隐藏目标每 tick 复查，以下间隔仅用于可见目标。

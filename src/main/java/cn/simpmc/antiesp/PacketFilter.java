@@ -43,6 +43,12 @@ final class PacketFilter extends PacketListenerAbstract {
     synchronized (s) {
       try {
         var type = e.getPacketType();
+        if (type == PacketType.Play.Server.PLAYER_INFO_UPDATE
+            && plugin.skins() != null && plugin.skins().enabled()) {
+          if (plugin.skins().rewrite(new WrapperPlayServerPlayerInfoUpdate(e)))
+            e.markForReEncode(true);
+          return;
+        }
         if (type == PacketType.Play.Server.RESPAWN) {
           s.resetDimension();
           return;

@@ -5,7 +5,7 @@ api-version: '1.21.11'
 author: SimpMC
 description: 登录即保护，阻止旁观和隐身实体同步，过滤玩家遮挡与方块更新
 depend: [packetevents]
-softdepend: [Citizens, DecentHolograms, ajLeaderboards, SimpMC-BedWars]
+softdepend: [Citizens, DecentHolograms, ajLeaderboards, SimpMC-BedWars, SkinsRestorer]
 commands:
   antiesp:
     description: SimpMC-AntiESP 管理
