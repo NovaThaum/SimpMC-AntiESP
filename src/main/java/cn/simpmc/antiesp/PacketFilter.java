@@ -44,7 +44,8 @@ final class PacketFilter extends PacketListenerAbstract {
       try {
         var type = e.getPacketType();
         if (type == PacketType.Play.Server.PLAYER_INFO_UPDATE
-            && plugin.skins() != null && plugin.skins().enabled()) {
+            && plugin.skins() != null
+            && plugin.skins().enabled()) {
           if (plugin.skins().rewrite(new WrapperPlayServerPlayerInfoUpdate(e)))
             e.markForReEncode(true);
           return;
@@ -52,6 +53,26 @@ final class PacketFilter extends PacketListenerAbstract {
         if (type == PacketType.Play.Server.RESPAWN) {
           s.resetDimension();
           return;
+        }
+        if (type == PacketType.Play.Server.PARTICLE) {
+          var particle = new WrapperPlayServerParticle(e);
+          var position = particle.getPosition();
+          var spread = particle.getOffset();
+          if (s.world != null
+              && plugin.entities.particleMayBelongToHidden(
+                  viewer,
+                  s.world,
+                  position.x,
+                  position.y,
+                  position.z,
+                  spread.x * 3.0,
+                  spread.y * 3.0,
+                  spread.z * 3.0,
+                  s.packetInvisible)) {
+            e.setCancelled(true);
+            s.blockedEntities++;
+            return;
+          }
         }
         if (type == PacketType.Play.Server.UNLOAD_CHUNK) {
           var p = new WrapperPlayServerUnloadChunk(e);
@@ -126,13 +147,16 @@ final class PacketFilter extends PacketListenerAbstract {
       s.presentationEntities.remove(p.getEntityId());
       EntityIndex.Info info = plugin.entities.byId.get(p.getEntityId());
       boolean packetOnlyPresentation =
-          info == null && (EntityPolicy.safeUnknownPresentation(p.getEntityType())
-              || EntityPolicy.armorStand(p.getEntityType())
-                  && plugin.decentHologram(p.getEntityId()));
+          info == null
+              && (EntityPolicy.safeUnknownPresentation(p.getEntityType())
+                  || EntityPolicy.armorStand(p.getEntityType())
+                      && plugin.decentHologram(p.getEntityId()));
       if (packetOnlyPresentation && target != null) s.suppressedSpawns.remove(target);
       if (target != null
           && !target.equals(viewer)
-          && (!s.ready || (!packetOnlyPresentation && info == null) || hidden(s, viewer, p.getEntityId()))) {
+          && (!s.ready
+              || (!packetOnlyPresentation && info == null)
+              || hidden(s, viewer, p.getEntityId()))) {
         s.suppressedSpawns.add(target);
         return true;
       }
@@ -257,8 +281,11 @@ final class PacketFilter extends PacketListenerAbstract {
         containsOwn |= own[i];
       }
       // The placer's feedback never waits for a ray trace of unrelated entries in the batch.
-      boolean allVisible = !containsOwn && !positions.isEmpty() && positions.size() <= 4
-          && immediatelyVisible(e, s, positions);
+      boolean allVisible =
+          !containsOwn
+              && !positions.isEmpty()
+              && positions.size() <= 4
+              && immediatelyVisible(e, s, positions);
       List<WrapperPlayServerMultiBlockChange.EncodedBlock> immediate = new ArrayList<>();
       for (int i = 0; i < blocks.length; i++) {
         BlockPos pos = positions.get(i);

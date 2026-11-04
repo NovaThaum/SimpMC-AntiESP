@@ -15,6 +15,7 @@ final class EntityIndex {
   private final Set<UUID> npcs = new HashSet<>();
   final Map<Integer, Info> byId = new ConcurrentHashMap<>();
   final Map<UUID, Info> byUuid = new ConcurrentHashMap<>();
+  private final Map<UUID, Info> forcedHidden = new ConcurrentHashMap<>();
 
   void initialize() {
     for (World world : Bukkit.getWorlds()) for (Entity entity : world.getEntities()) update(entity);
@@ -43,6 +44,10 @@ final class EntityIndex {
   }
 
   void publish(Entity entity, boolean invisible, boolean spectator) {
+    boolean presentation = presentationArmorStand(entity, invisible);
+    boolean forced = (invisible && !presentation) || spectator;
+    boolean captureLocation = forced || entity instanceof Player;
+    Location location = captureLocation ? entity.getLocation() : null;
     Info info =
         new Info(
             entity.getEntityId(),
@@ -52,9 +57,14 @@ final class EntityIndex {
             npcs.contains(entity.getUniqueId()),
             invisible,
             spectator,
-            presentationArmorStand(entity, invisible));
+            presentation,
+            captureLocation ? location.getX() : Double.NaN,
+            captureLocation ? location.getY() : Double.NaN,
+            captureLocation ? location.getZ() : Double.NaN);
     byId.put(info.id(), info);
     byUuid.put(info.uuid(), info);
+    if (info.forcedHidden()) forcedHidden.put(info.uuid(), info);
+    else forcedHidden.remove(info.uuid());
   }
 
   void remove(Entity entity) {
@@ -62,6 +72,44 @@ final class EntityIndex {
     loaded.remove(entity.getUniqueId());
     byId.remove(entity.getEntityId());
     byUuid.remove(entity.getUniqueId());
+    forcedHidden.remove(entity.getUniqueId());
+  }
+
+  boolean particleMayBelongToHidden(
+      UUID viewer,
+      UUID world,
+      double x,
+      double y,
+      double z,
+      double spreadX,
+      double spreadY,
+      double spreadZ,
+      Set<Integer> packetInvisible) {
+    for (Info info : forcedHidden.values()) {
+      if (particleOverlaps(viewer, world, x, y, z, spreadX, spreadY, spreadZ, info)) return true;
+    }
+    for (int id : packetInvisible) {
+      Info info = byId.get(id);
+      if (info != null && particleOverlaps(viewer, world, x, y, z, spreadX, spreadY, spreadZ, info))
+        return true;
+    }
+    return false;
+  }
+
+  private static boolean particleOverlaps(
+      UUID viewer,
+      UUID world,
+      double x,
+      double y,
+      double z,
+      double spreadX,
+      double spreadY,
+      double spreadZ,
+      Info info) {
+    return !viewer.equals(info.uuid())
+        && world.equals(info.world())
+        && ParticlePrivacy.overlapsHiddenEntity(
+            x, y, z, spreadX, spreadY, spreadZ, info.x(), info.y(), info.z());
   }
 
   void refresh() {
@@ -78,7 +126,8 @@ final class EntityIndex {
           && !npcs.contains(entity.getUniqueId())
           && !invisible
           && (old == null || !old.forcedHidden())) continue;
-      publish(entity, invisible, entity instanceof Player p && p.getGameMode() == GameMode.SPECTATOR);
+      publish(
+          entity, invisible, entity instanceof Player p && p.getGameMode() == GameMode.SPECTATOR);
     }
   }
 
@@ -117,7 +166,10 @@ final class EntityIndex {
       boolean npc,
       boolean invisible,
       boolean spectator,
-      boolean presentation) {
+      boolean presentation,
+      double x,
+      double y,
+      double z) {
     boolean privacyInvisible() {
       return invisible && !presentation;
     }

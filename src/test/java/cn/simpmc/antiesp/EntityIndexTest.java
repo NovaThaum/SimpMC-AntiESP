@@ -3,8 +3,10 @@ package cn.simpmc.antiesp;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import java.util.Set;
 import java.util.UUID;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.ArmorStand;
@@ -22,6 +24,7 @@ class EntityIndexTest {
     when(entity.getUniqueId()).thenReturn(id);
     when(entity.getWorld()).thenReturn(world);
     when(world.getUID()).thenReturn(UUID.randomUUID());
+    when(entity.getLocation()).thenReturn(new Location(world, 10, 64, -4));
     when(entity.getEntityId()).thenReturn(12);
     when(entity.isValid()).thenReturn(true);
     EntityIndex index = new EntityIndex();
@@ -30,11 +33,16 @@ class EntityIndexTest {
     when(entity.isInvisible()).thenReturn(true);
     index.refresh();
     assertTrue(index.byUuid.get(id).forcedHidden());
+    assertTrue(
+        index.particleMayBelongToHidden(
+            UUID.randomUUID(), world.getUID(), 10, 64.1, -4, 0, 0, 0, Set.of()));
+    assertFalse(
+        index.particleMayBelongToHidden(
+            UUID.randomUUID(), UUID.randomUUID(), 10, 64.1, -4, 0, 0, 0, Set.of()));
     when(entity.getEntityId()).thenReturn(13);
     index.updateNpc(entity);
     assertNull(index.byId.get(12));
     assertTrue(index.byId.get(13).npc());
-    verify(entity, never()).getLocation();
     verify(entity, never()).getBoundingBox();
   }
 
@@ -45,6 +53,7 @@ class EntityIndexTest {
     when(stand.getUniqueId()).thenReturn(UUID.randomUUID());
     when(stand.getWorld()).thenReturn(world);
     when(world.getUID()).thenReturn(UUID.randomUUID());
+    when(stand.getLocation()).thenReturn(new Location(world, 0, 64, 0));
     when(stand.getEntityId()).thenReturn(20);
     when(stand.isInvisible()).thenReturn(true);
     when(stand.isMarker()).thenReturn(true);
