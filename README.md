@@ -1,6 +1,6 @@
 # SimpMC-AntiESP
 
-作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.9-SNAPSHOT`。
+作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.0.10-SNAPSHOT`。
 
 ## 防护行为
 
@@ -23,7 +23,7 @@
 
 ## 安装与命令
 
-把 `SimpMC-AntiESP-1.0.9-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和 SkinsRestorer 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
+把 `SimpMC-AntiESP-1.0.10-SNAPSHOT.jar` 与 [PacketEvents Spigot 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0) 放入 `plugins/`，重启 Paper 1.21.11，玩家登录后自动生效。Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars 和 SkinsRestorer 为软依赖；未安装时核心保护仍可用。Citizens 已适配并实测 `2.0.41 build 4138`；DecentHolograms 的纯发包盔甲架适配实测 `2.10.1`。
 
 - `/antiesp status`（别名 `/sae status`）：查看隐藏关系、待同步坐标、拦截/恢复、即时放行和方块预算触顶计数；玩家执行时还显示自身服务器、发送、客户端和有效视距。另显示最近最多 200 tick 总耗时、实体阶段（含状态刷新）、方块/效果阶段的平均/P95/最大值，以及最近最多 200 次恢复调用耗时。
 - 状态末行显示皮肤检查开关、后台任务与缓存占用、已检查/修复/失败计数及签名服务来源。
@@ -66,7 +66,7 @@
 mvn -B -ntp verify
 ```
 
-输出 `target/SimpMC-AntiESP-1.0.9-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars、SkinsRestorer 和测试依赖均不打包进本插件。
+输出 `target/SimpMC-AntiESP-1.0.10-SNAPSHOT.jar`。Paper、PacketEvents、Citizens、DecentHolograms、ajLeaderboards、SimpMC-BedWars、SkinsRestorer 和测试依赖均不打包进本插件。
 
 本地单元测试和 Paper 实服协议测试见 [验证记录](docs/VALIDATION.md)。测试客户端检查收到的数据包，不替代真实游戏客户端的画面体验测试和多人负载测试。
 
