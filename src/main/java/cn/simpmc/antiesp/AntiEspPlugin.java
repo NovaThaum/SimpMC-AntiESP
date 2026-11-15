@@ -49,6 +49,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     saveDefaultConfig();
     migrateConfig();
     settings = Settings.read(getConfig());
+    ChunkPrivacy.initializeOpacity();
     skins = new SkinProtection(this);
     entities.initialize();
     citizens = CitizensSupport.load(this);
@@ -63,8 +64,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     task = Bukkit.getScheduler().runTaskTimer(this, this::tick, 1, 1);
     getLogger()
         .info(
-            "SimpMC-AntiESP login protection active; spectator/invisible entities blocked; no"
-                + " AntiXray. PacketEvents "
+            "SimpMC-AntiESP all-entity LOS and initial chunk privacy active. PacketEvents "
                 + PacketEvents.getAPI().getVersion());
   }
 
@@ -105,6 +105,14 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       getConfig().set("config-version", 6);
       saveConfig();
     }
+    if (getConfig().getInt("config-version", 1) < 7) {
+      getConfig().set("entities.enabled", getConfig().getBoolean("players.enabled", true));
+      getConfig().set("players.enabled", null);
+      getConfig().set("players.check-interval-ticks", null);
+      getConfig().set("players.hide-delay-ticks", null);
+      getConfig().set("config-version", 7);
+      saveConfig();
+    }
   }
 
   ViewerState connection(User user) {
@@ -132,6 +140,14 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       s.world = p.getWorld().getUID();
       s.ready = true;
       s.bypass = bypass(p);
+      Location eye = p.getEyeLocation();
+      s.terrain.camera(
+          eye.getX(),
+          eye.getY(),
+          eye.getZ(),
+          ViewRange.effective(
+                  p.getViewDistance(), p.getSendViewDistance(), p.getClientViewDistance())
+              .chunks());
     }
     entities.update(p);
     return s;
@@ -201,22 +217,16 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       // First tracking may occur after this tick's scan. Check current geometry here instead
       // of denying a visible new target only because its UUID has no prior allow entry.
       if (!info.forcedHidden()
-          && target instanceof Player player
-          && !info.npc()
-          && settings.players()
+          && settings.entities()
           && !s.bypass
           && !s.allowed.contains(target.getUniqueId())
-          && new Visibility(viewer).player(player)) {
+          && new Visibility(viewer).entity(target)) {
         Set<UUID> allowed = new HashSet<>(s.allowed);
         allowed.add(target.getUniqueId());
         s.allowed = Set.copyOf(allowed);
       }
       if (info.forcedHidden()
-          || target instanceof Player
-              && !info.npc()
-              && settings.players()
-              && !s.bypass
-              && !s.allowed.contains(target.getUniqueId())) {
+          || settings.entities() && !s.bypass && !s.allowed.contains(target.getUniqueId())) {
         e.setCancelled(true);
         s.suppressedSpawns.add(target.getUniqueId());
       }
@@ -269,6 +279,12 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     if (s == null) return;
     synchronized (s) {
       s.allowed = Set.of();
+      if (e.getTo() != null)
+        s.terrain.camera(
+            e.getTo().getX(),
+            e.getTo().getY() + e.getPlayer().getEyeHeight(),
+            e.getTo().getZ(),
+            s.viewChunks);
       if (e.getTo() != null && e.getFrom().getWorld() != e.getTo().getWorld()) {
         s.resetDimension();
         s.world = e.getTo().getWorld().getUID();
@@ -350,10 +366,9 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
         s.awaitingWorld = false;
         s.bypass = bypass(p);
         Visibility visibility = new Visibility(p);
-        boolean changedRange = s.viewChunks != visibility.viewChunks();
         s.viewChunks = visibility.viewChunks();
-        updateEntities(
-            p, s, online, forced, visibility, changedRange || tick % settings.interval() == 0);
+        s.terrain.camera(visibility.eyeX(), visibility.eyeY(), visibility.eyeZ(), s.viewChunks);
+        updateEntities(p, s, forced, visibility);
         frames.add(new ViewerFrame(p, s, visibility));
       }
     }
@@ -383,16 +398,12 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   private record ViewerFrame(Player player, ViewerState state, Visibility visibility) {}
 
   private void updateEntities(
-      Player viewer,
-      ViewerState s,
-      List<Player> online,
-      List<Entity> forced,
-      Visibility visibility,
-      boolean checkLos) {
+      Player viewer, ViewerState s, List<Entity> forced, Visibility visibility) {
     Map<UUID, Entity> targets = new LinkedHashMap<>();
-    for (Player target : online)
-      if (s.knownEntities.containsKey(target.getEntityId()))
-        targets.put(target.getUniqueId(), target);
+    for (UUID id : s.knownEntities.values()) {
+      Entity target = entities.entity(id);
+      if (target != null) targets.put(id, target);
+    }
     for (Entity target : forced)
       if (target.getWorld() == viewer.getWorld()) targets.put(target.getUniqueId(), target);
     for (UUID id : s.hidden) {
@@ -411,24 +422,16 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       EntityIndex.Info info = entities.byUuid.get(id);
       if (info == null) continue;
       if (!info.privacyInvisible()) s.packetInvisible.remove(info.id());
-      boolean occlusion = settings.players() && target instanceof Player && !info.npc();
+      boolean occlusion = settings.entities();
       boolean los = true;
-      if (EntityPolicy.needsLineOfSight(info.privacyInvisible(), info.spectator(), s.bypass, occlusion)) {
-        Player player = (Player) target;
-        // Hidden targets still get a fresh LOS check every tick. Visible targets on skipped
-        // scans still obey distance changes; a full LOS call already checks that distance.
-        los =
-            checkLos || !s.allowed.contains(id)
-                ? visibility.player(player)
-                : visibility.inRange(player);
+      if (EntityPolicy.needsLineOfSight(
+          info.privacyInvisible(), info.spectator(), s.bypass, occlusion)) {
+        los = visibility.entity(target);
       }
       boolean visible =
-          EntityPolicy.visible(false, info.privacyInvisible(), info.spectator(), s.bypass, occlusion, los);
+          EntityPolicy.visible(
+              false, info.privacyInvisible(), info.spectator(), s.bypass, occlusion, los);
       if (visible) s.lastSeen.put(id, tick);
-      else if (!info.forcedHidden()
-          && settings.hideDelay() > 0
-          && tick - s.lastSeen.getOrDefault(id, Long.MIN_VALUE / 2) <= settings.hideDelay())
-        visible = true;
       if (visible) {
         allowed.add(id);
         if (s.hidden.contains(id) || s.suppressedSpawns.contains(id)) {
@@ -438,6 +441,11 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       }
     }
     s.allowed = Set.copyOf(allowed);
+    for (VirtualPresentation virtual : s.virtual.values()) {
+      boolean visible = s.bypass || !settings.entities() || visibility.block(virtual.position());
+      if (visible && !virtual.sent) virtual.show(s.connection);
+      else if (!visible && virtual.sent) virtual.hide(s.connection);
+    }
     for (Entity target : targets.values()) {
       UUID id = target.getUniqueId();
       if (target == viewer) continue;
@@ -461,6 +469,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     boolean bypass = s.bypass || !settings.blocks();
     User user = PacketEvents.getAPI().getPlayerManager().getUser(p);
     if (user == null) return;
+    if (bypass) s.terrain.release(user, p::isChunkSent);
     s.updateEye(visibility.eyeX(), visibility.eyeY(), visibility.eyeZ());
     long started = System.nanoTime();
     long budget = settings.blockBudgetMicros() * 1000L;
@@ -483,11 +492,14 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       if (bypass || visibility.block(pos)) {
         if (e.getValue().block() != null) user.sendPacketSilently(e.getValue().block());
         if (e.getValue().tile() != null) user.sendPacketSilently(e.getValue().tile());
+        s.terrain.delivered(pos);
         s.restoredBlocks++;
       } else s.requeue(pos, e.getValue());
     }
+    s.terrain.recover(s, visibility, settings.terrainChecks(), started + budget, user, bypass);
     if (System.nanoTime() - started >= budget
-        && (s.pendingChecksRemaining > 0 || !s.effects.isEmpty())) s.blockBudgetHits++;
+        && (s.pendingChecksRemaining > 0 || !s.effects.isEmpty() || s.terrain.pending()))
+      s.blockBudgetHits++;
   }
 
   @Override
@@ -508,6 +520,9 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
         }
         User user = PacketEvents.getAPI().getPlayerManager().getUser(p);
         if (user != null && p.getWorld().getUID().equals(s.world)) {
+          s.terrain.release(user, p::isChunkSent);
+          for (VirtualPresentation virtual : s.virtual.values())
+            if (!virtual.sent) virtual.show(user);
           var e = s.pending.poll();
           while (e != null) {
             if (p.isChunkSent(e.getKey().chunkKey())) {
@@ -532,10 +547,11 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
         sender.sendMessage("队列容量修改对新连接生效；其他配置立即生效。");
       settings = next;
       if (skins != null) skins.configure();
-      sender.sendMessage("配置已重载。旁观/隐身实体保护持续启用。无 AntiXray。");
+      sender.sendMessage("配置已重载。全实体视线和区块保护已更新；首次区块保护请重新连接验证。");
       return true;
     }
-    long hidden = 0,
+    long terrain = 0,
+        hidden = 0,
         pending = 0,
         blocked = 0,
         restored = 0,
@@ -545,6 +561,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     for (ViewerState s : viewers.values())
       synchronized (s) {
         hidden += s.hidden.size();
+        terrain += s.terrain.size();
         pending += s.pending.size();
         blocked += s.blockedBlocks + s.blockedEntities;
         restored += s.restoredBlocks;
@@ -553,7 +570,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
         budgetHits += s.blockBudgetHits;
       }
     sender.sendMessage(
-        "SimpMC-AntiESP " + getPluginMeta().getVersion() + " | Paper 1.21.11 | 登录即保护 | 无 AntiXray");
+        "SimpMC-AntiESP " + getPluginMeta().getVersion() + " | Paper 1.21.11 | 全实体视线 + 初始区块保护");
     if (sender instanceof Player p) {
       var range =
           ViewRange.effective(
@@ -574,6 +591,8 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     sender.sendMessage(
         "隐藏实体关系: "
             + hidden
+            + " | 区块快照: "
+            + terrain
             + " | 待同步坐标: "
             + pending
             + " | 累计拦截: "

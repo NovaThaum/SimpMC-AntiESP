@@ -78,6 +78,7 @@ final class PacketFilter extends PacketListenerAbstract {
           var p = new WrapperPlayServerUnloadChunk(e);
           long key = BlockPos.chunkKey(p.getChunkX(), p.getChunkZ());
           s.pending.removeChunk(key);
+          s.terrain.unload(key);
           s.invalidateBlocks();
           s.effects.removeIf(f -> f.pos().chunkKey() == key);
           return;
@@ -113,17 +114,21 @@ final class PacketFilter extends PacketListenerAbstract {
   }
 
   private boolean hidden(ViewerState s, UUID viewer, int id) {
+    VirtualPresentation virtual = s.virtual.get(id);
+    if (virtual != null) {
+      if (!s.bypass
+          && plugin.settings.entities()
+          && s.terrain.size() > 0
+          && !s.terrain.visible(virtual.position())) virtual.hide(s.connection);
+      return !virtual.sent;
+    }
     EntityIndex.Info info = plugin.entities.byId.get(id);
     UUID target = info != null ? info.uuid() : s.knownEntities.get(id);
     if (viewer.equals(target)) return false;
     if (s.packetInvisible.contains(id)) return true;
     if (info == null) return target != null && s.suppressedSpawns.contains(target);
     return info.forcedHidden()
-        || info.player()
-            && !info.npc()
-            && plugin.settings.players()
-            && !s.bypass
-            && !s.allowed.contains(target);
+        || plugin.settings.entities() && !s.bypass && !s.allowed.contains(target);
   }
 
   private boolean hiddenEntity(PacketSendEvent e, ViewerState s, UUID viewer) {
@@ -134,6 +139,7 @@ final class PacketFilter extends PacketListenerAbstract {
         UUID target = s.knownEntities.remove(removed);
         s.packetInvisible.remove(removed);
         s.presentationEntities.remove(removed);
+        s.virtual.remove(removed);
         if (target != null && !plugin.entities.byUuid.containsKey(target))
           s.suppressedSpawns.remove(target);
       }
@@ -151,16 +157,28 @@ final class PacketFilter extends PacketListenerAbstract {
               && (EntityPolicy.safeUnknownPresentation(p.getEntityType())
                   || EntityPolicy.armorStand(p.getEntityType())
                       && plugin.decentHologram(p.getEntityId()));
-      if (packetOnlyPresentation && target != null) s.suppressedSpawns.remove(target);
-      if (target != null
-          && !target.equals(viewer)
-          && (!s.ready
-              || (!packetOnlyPresentation && info == null)
-              || hidden(s, viewer, p.getEntityId()))) {
-        s.suppressedSpawns.add(target);
+      if (packetOnlyPresentation) {
+        VirtualPresentation virtual = new VirtualPresentation(p);
+        if (s.virtual.size() >= 4096 && !s.virtual.containsKey(p.getEntityId())) {
+          s.overloaded = true;
+          return true;
+        }
+        s.virtual.put(p.getEntityId(), virtual);
+        s.presentationEntities.add(p.getEntityId());
+        virtual.sent =
+            s.ready
+                && !s.awaitingWorld
+                && (s.bypass
+                    || !plugin.settings.entities()
+                    || s.terrain.visible(virtual.position()));
+        return !virtual.sent;
+      }
+      s.virtual.remove(p.getEntityId());
+      if (!viewer.equals(target)
+          && (!s.ready || info == null || hidden(s, viewer, p.getEntityId()))) {
+        if (target != null) s.suppressedSpawns.add(target);
         return true;
       }
-      if (packetOnlyPresentation) s.presentationEntities.add(p.getEntityId());
       return false;
     }
     if (t == PacketType.Play.Server.ENTITY_RELATIVE_MOVE)
@@ -243,21 +261,73 @@ final class PacketFilter extends PacketListenerAbstract {
       }
       return false;
     }
-    return id >= 0 && hidden(s, viewer, id);
+    if (id < 0) return false;
+    VirtualPresentation virtual = s.virtual.get(id);
+    if (virtual != null) {
+      Object packet = e.getLastUsedWrapper();
+      if (packet instanceof WrapperPlayServerEntityRelativeMove p)
+        virtual.move(p.getDeltaX(), p.getDeltaY(), p.getDeltaZ());
+      else if (packet instanceof WrapperPlayServerEntityRelativeMoveAndRotation p) {
+        virtual.move(p.getDeltaX(), p.getDeltaY(), p.getDeltaZ());
+        virtual.spawn.setYaw(p.getYaw());
+        virtual.spawn.setPitch(p.getPitch());
+      } else if (packet instanceof WrapperPlayServerEntityTeleport p) {
+        virtual.spawn.setPosition(p.getPosition());
+        virtual.spawn.setYaw(p.getYaw());
+        virtual.spawn.setPitch(p.getPitch());
+      } else if (packet instanceof WrapperPlayServerEntityPositionSync p) {
+        virtual.spawn.setPosition(p.getValues().getPosition());
+        virtual.spawn.setYaw(p.getValues().getYaw());
+        virtual.spawn.setPitch(p.getValues().getPitch());
+      } else if (packet instanceof WrapperPlayServerEntityMetadata p)
+        for (var data : p.getEntityMetadata()) virtual.metadata.put(data.getIndex(), data);
+      else if (packet instanceof WrapperPlayServerEntityEquipment p)
+        virtual.equipment = new WrapperPlayServerEntityEquipment(id, List.copyOf(p.getEquipment()));
+      else if (packet instanceof WrapperPlayServerEntityRotation p) {
+        virtual.spawn.setYaw(p.getYaw());
+        virtual.spawn.setPitch(p.getPitch());
+      } else if (packet instanceof WrapperPlayServerEntityHeadLook p)
+        virtual.spawn.setHeadYaw(p.getHeadYaw());
+      else if (packet instanceof WrapperPlayServerEntityVelocity p)
+        virtual.spawn.setVelocity(Optional.of(p.getVelocity()));
+    }
+    return hidden(s, viewer, id);
   }
 
   private void blocks(PacketSendEvent e, ViewerState s, Settings config) {
     var t = e.getPacketType();
     if (isEffect(t) && (!config.blocks() || s.bypass)) return;
     if (t == PacketType.Play.Server.CHUNK_DATA) {
-      s.pending.removeChunk(ChunkHeader.key(e));
+      var p = new WrapperPlayServerChunkData(e);
+      long key = BlockPos.chunkKey(p.getColumn().getX(), p.getColumn().getZ());
+      if (!s.terrain.contains(key) && s.terrain.size() >= config.terrainLimit()) {
+        s.overloaded = true;
+        cancel(e, s);
+        return;
+      }
+      s.pending.removeChunk(key);
+      p.setColumn(s.terrain.mask(p.getColumn(), e.getUser().getMinWorldHeight()));
+      s.terrain.light(p.getColumn().getX(), p.getColumn().getZ(), p.getLightData());
+      p.setLightData(s.terrain.filteredLight(p.getColumn().getX(), p.getColumn().getZ()));
+      e.markForReEncode(true);
       s.invalidateBlocks();
+    } else if (t == PacketType.Play.Server.UPDATE_LIGHT) {
+      var p = new WrapperPlayServerUpdateLight(e);
+      s.terrain.light(p.getX(), p.getZ(), p.getLightData());
+      var light = s.terrain.filteredLight(p.getX(), p.getZ());
+      if (light == null) {
+        cancel(e, s);
+        return;
+      }
+      p.setLightData(light);
+      e.markForReEncode(true);
     } else if (t == PacketType.Play.Server.BLOCK_CHANGE) {
       var p = new WrapperPlayServerBlockChange(e);
       BlockPos position = pos(p.getBlockPosition());
-      if (s.recentOwnChange(position, System.nanoTime())
-          || immediatelyVisible(e, s, List.of(position))) {
+      s.terrain.block(position, p.getBlockId());
+      if (immediatelyVisible(e, s, List.of(position))) {
         s.pending.remove(position);
+        s.terrain.delivered(position);
         s.invalidateBlocks();
         s.immediateBlocks++;
         return;
@@ -273,25 +343,17 @@ final class PacketFilter extends PacketListenerAbstract {
       List<BlockPos> positions = new ArrayList<>(blocks.length);
       for (var block : blocks)
         positions.add(new BlockPos(block.getX(), block.getY(), block.getZ()));
-      long now = System.nanoTime();
-      boolean[] own = new boolean[blocks.length];
-      boolean containsOwn = false;
-      for (int i = 0; i < blocks.length; i++) {
-        own[i] = s.recentOwnChange(positions.get(i), now);
-        containsOwn |= own[i];
-      }
-      // The placer's feedback never waits for a ray trace of unrelated entries in the batch.
+      for (int i = 0; i < blocks.length; i++)
+        s.terrain.block(positions.get(i), blocks[i].getBlockId());
       boolean allVisible =
-          !containsOwn
-              && !positions.isEmpty()
-              && positions.size() <= 4
-              && immediatelyVisible(e, s, positions);
+          !positions.isEmpty() && positions.size() <= 4 && immediatelyVisible(e, s, positions);
       List<WrapperPlayServerMultiBlockChange.EncodedBlock> immediate = new ArrayList<>();
       for (int i = 0; i < blocks.length; i++) {
         BlockPos pos = positions.get(i);
-        if (own[i] || allVisible) {
+        if (allVisible) {
           immediate.add(blocks[i]);
           s.pending.remove(pos);
+          s.terrain.delivered(pos);
           continue;
         }
         // EncodedBlock accessors already return absolute world coordinates.
@@ -316,8 +378,14 @@ final class PacketFilter extends PacketListenerAbstract {
     } else if (t == PacketType.Play.Server.BLOCK_ENTITY_DATA) {
       var p = new WrapperPlayServerBlockEntityData(e);
       BlockPos position = pos(p.getPosition());
-      if (s.recentOwnChange(position, System.nanoTime())
-          || !s.pending.contains(position) && immediatelyVisible(e, s, List.of(position))) {
+      s.terrain.tile(
+          position,
+          new com.github.retrooper.packetevents.protocol.world.chunk.TileEntity(
+              (byte) (((position.x() & 15) << 4) | (position.z() & 15)),
+              (short) position.y(),
+              p.getType(),
+              p.getNBT()));
+      if (!s.pending.contains(position) && immediatelyVisible(e, s, List.of(position))) {
         s.pending.remove(position);
         s.invalidateBlocks();
         s.immediateBlocks++;

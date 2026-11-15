@@ -1,7 +1,7 @@
 # 仅支持 Paper 1.21.11 + PacketEvents 2.14.0；修改后 /antiesp reload。
-config-version: 6
+config-version: 7
 # 登录即保护，无需命令。旁观和隐身实体始终对其他客户端隐藏，包括 OP/绕过权限。
-# 下列世界排除/绕过权限只影响普通玩家遮挡与方块更新过滤。
+# 下列世界排除/绕过权限影响普通实体遮挡与区块内容/更新过滤。
 excluded-worlds: []
 skins:
   # 仅把身体基础层的透明/半透明像素填为不透明黑色；保留帽子、衣服外层透明。
@@ -10,22 +10,25 @@ skins:
   # 安装 SkinsRestorer 15.x 时使用其 MineSkin API 与密钥配置，此项不使用。
   # 未安装时可在此填写自己的 MineSkin API key；服务限流/失败保留原皮肤。
   mineskin-api-key: ''
-players:
+entities:
   enabled: true
-  # 全方向遮挡检测；隐藏目标每 tick 复查，以下间隔仅用于可见目标。
-  check-interval-ticks: 1
+  # 所有真实实体（含生物、掉落物、NPC、展示实体）每 tick 检查，不提供延迟隐藏。
+  # 全方向遮挡检测；不按朝向裁切，兼容转头和第三人称。
   # 水平边界 = min(Paper 每玩家视距, 发送视距, 客户端上报视距) * 16。
   # 高度差不缩短边界；实体还受服务器自身跟踪范围及区块发送状态限制。
-  # Citizens NPC 距离由 Citizens 管理；旁观/隐身保护仍强制执行。
   # 只采样当前真实包围盒，不扩张、不按延迟或速度预测提前显示。
-  # 默认立即隐藏。大于零会额外泄露对应 tick 数的实时位置。
-  hide-delay-ticks: 0
+players:
   # 定位栏能够泄露坐标，默认拦截所有 waypoint 包。
   block-waypoints: true
 blocks:
   enabled: true
   # 对客户端持有的区块按视线过滤；不以距离扣留本来可见的变化。
-  # 不包含 AntiXray：初次区块的方块状态、调色板、方块实体 NBT 原样发送。
+  # 初次加载及整块重发都重新构造调色板：不可见方块（含空气）替换为石头。
+  # 隐藏区域的方块实体 NBT、高度图和光照数据不直接发送；可见后补发真实状态。
+  # 每 tick 最多扫描的初始区块恢复坐标数，与后续更新共用下面的耗时预算。
+  terrain-checks-per-tick: 32768
+  # 每观察者保存的真实区块快照上限，按实际发送视距调整；超限断开而不泄露。
+  max-terrain-chunks-per-player: 1024
   # 每个观察者每 tick 检查的待发送坐标数；越低恢复越慢。
   checks-per-tick: 256
   # 单个观察者每 tick 处理积压方块/效果的目标耗时上限（微秒）；

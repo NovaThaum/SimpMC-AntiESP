@@ -6,6 +6,7 @@ import cn.simpmc.antiesp.core.BlockPos;
 import java.lang.reflect.Proxy;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.util.BoundingBox;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,37 @@ class VisibilityTest {
               case "getBoundingBox" -> new BoundingBox(x - .3, 80, .2, x + .3, 80 + height, .8);
               default -> null;
             });
+  }
+
+  @Test
+  void ordinaryMobAndItemUseTheSameOcclusionAndRangeAsPlayers() {
+    Entity mob =
+        proxy(
+            Entity.class,
+            method ->
+                switch (method) {
+                  case "getWorld" -> world;
+                  case "getLocation" -> new Location(world, 4.5, 80, .5);
+                  case "getBoundingBox" -> new BoundingBox(4.2, 80, .2, 4.8, 81.8, .8);
+                  default -> null;
+                });
+    Entity item =
+        proxy(
+            Entity.class,
+            method ->
+                switch (method) {
+                  case "getWorld" -> world;
+                  case "getLocation" -> new Location(world, 4.5, 80, .5);
+                  case "getBoundingBox" -> new BoundingBox(4.4, 80, .4, 4.6, 80.25, .6);
+                  default -> null;
+                });
+    var wall = new Visibility(world, new Location(world, .5, 81.62, .5), (x, y, z) -> x == 2);
+    var open = new Visibility(world, new Location(world, .5, 81.62, .5), (x, y, z) -> false);
+    assertFalse(wall.entity(mob));
+    assertFalse(wall.entity(item));
+    assertTrue(open.entity(mob));
+    assertTrue(open.entity(item));
+    assertFalse(open.block(new BlockPos(600, 80, 0)));
   }
 
   @Test

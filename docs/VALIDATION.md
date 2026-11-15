@@ -1,5 +1,30 @@
 # 验证记录
 
+## 1.1.0-SNAPSHOT：全实体过滤和首次区块保护
+
+验证日期：2026-11-15。Java 21 下 `mvn -o verify -q` 通过，56 项单元测试通过，0 失败/错误。新增 `ChunkPrivacyTest` 覆盖首包隐藏状态与空气、真实调色板残留、隐藏 NBT、高度图、光照裁剪、最新状态优先、方块邻域优先恢复、区块卸载及换世界清理；`VisibilityTest` 新增普通生物、掉落物和有效视距检查。
+
+隔离服务器使用 Paper `1.21.11-132`、PacketEvents `2.14.0` 和本插件 `1.1.0-SNAPSHOT`，没有加载生产插件或修改原 `test-server/` 的世界。`src/test/protocol/privacy.cjs` 使用两个真实 Minecraft 协议连接，检查原始完整区块数据和增量包：
+
+- 初始隐藏矿物、空气格替换为石头，隐藏告示牌 NBT 和真实高度图未发送。
+- 墙后玩家、普通僵尸和掉落物没有生成或位置数据泄漏。
+- 隐藏方块连续变化暂缓发送；拆墙后实体重新生成，并恢复最新状态。
+- 挖开相邻方块后，初始被替换的矿物和告示牌 NBT 恢复。
+- 曾经可见的区域重新被墙遮挡后，不再收到该处的新变化。
+- 传送离开并返回时确认收到新的完整区块包，隐藏的新状态仍被替换。
+
+测试初期暴露了重复全区块光照射线及过量光照补发的问题，已改为预算内扫描、变更小节补发和每 tick 至多两个区块的光照恢复。另补上方块邻域优先队列，避免挖洞后等待全区块扫描才恢复洞内原有内容。先前失败轮次不算通过证据。
+
+最终源码再次构建后，上述完整协议脚本返回 `PROTOCOL_EXIT=0`。交付文件为 `artifacts/SimpMC-AntiESP-1.1.0-SNAPSHOT.jar`，SHA-256 `907DCFECB93AD9B99179D72212B6409424505A36BC8C2060797D83BEADF9EFE2`；与本轮测试服实际加载的 JAR 哈希一致。归档内版本为 `1.1.0-SNAPSHOT`，含新增区块保护和纯发包展示实体恢复类，不含 JUnit/Mockito 或测试类。
+
+未验证真实图形客户端观感、大型多人负载、ViaVersion/Folia、此版本与 Citizens/DecentHolograms/BedWars 的完整组合。初始占位和恢复预算可能产生短暂的地形或光照恢复延迟；没有部署生产服，也没有推送或发布远端版本。
+
+### 复现协议测试
+
+准备全新隔离目录 `target/privacy-server/`，放入 Paper 1.21.11 的 `paper.jar`，在其 `plugins/` 中放 PacketEvents 2.14.0 和构建产物。配置 `server-ip=127.0.0.1`、`server-port=25587`、`online-mode=false`、`view-distance=2`、`simulation-distance=2` 和平坦世界，并按服务器自己的流程处理 EULA。脚本会填方块、传送玩家和召唤实体，请只对隔离测试世界运行。
+
+使用 Java 21，在一个终端运行 `node src/test/protocol/server.cjs target/privacy-server`。另一个终端安装 `minecraft-protocol`、`minecraft-data`、`prismarine-chunk` 和 `vec3`，令 `NODE_PATH` 指向其 `node_modules`，执行 `node --max-old-space-size=512 src/test/protocol/privacy.cjs`。命令桥仅监听本机 `127.0.0.1:25588`。测试结束后通过命令桥发送 `stop` 或在运行桥的终端按 Ctrl+C 正常停止服务器。
+
 ## 1.0.10-SNAPSHOT：隐身实体粒子过滤
 
 验证日期：2026-11-05。Java 21 下 `mvn -B -ntp verify` 通过，49 项单元测试全部通过（0 失败/错误）。新增测试覆盖疾跑尘土脚部范围、身体周围粒子、粒子扩散范围、远处粒子、跨世界隔离，以及隐身实体位置快照和包线程隐身状态竞态。

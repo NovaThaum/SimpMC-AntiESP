@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.util.BoundingBox;
 
@@ -60,13 +61,17 @@ final class Visibility {
     return eye.getZ();
   }
 
-  boolean inRange(Player target) {
+  boolean inRange(Entity target) {
     if (target.getWorld() != world) return false;
     Location location = target.getLocation();
     return range.contains(eye.getX(), eye.getZ(), location.getX(), location.getZ());
   }
 
   boolean player(Player target) {
+    return entity(target);
+  }
+
+  boolean entity(Entity target) {
     if (!inRange(target)) return false;
     BoundingBox actual = target.getBoundingBox();
     double cx = actual.getCenterX(), cy = actual.getCenterY(), cz = actual.getCenterZ();
@@ -100,6 +105,7 @@ final class Visibility {
   }
 
   boolean block(BlockPos p) {
+    if (!range.contains(eye.getX(), eye.getZ(), p.x() + .5, p.z() + .5)) return false;
     double cx = p.x() + .5, cy = p.y() + .5, cz = p.z() + .5;
     if (ray(cx, cy, cz, true)) return true;
     // Check face corners inside the target cell, not just the centre of a visible surface.

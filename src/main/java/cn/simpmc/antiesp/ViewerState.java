@@ -18,9 +18,11 @@ final class ViewerState {
   final Set<Integer> packetInvisible = new HashSet<>();
   final Set<Integer> presentationEntities = new HashSet<>();
   final Map<Integer, UUID> knownEntities = new HashMap<>();
+  final Map<Integer, VirtualPresentation> virtual = new HashMap<>();
   final Map<UUID, Long> lastSeen = new HashMap<>();
   final Map<BlockPos, Long> knownChanges = new LinkedHashMap<>();
   final PendingUpdates<Update> pending;
+  final ChunkPrivacy terrain;
   final ArrayDeque<Transient> effects = new ArrayDeque<>();
   long blockedEntities,
       blockedBlocks,
@@ -34,11 +36,17 @@ final class ViewerState {
   double lastEyeX = Double.NaN, lastEyeY = Double.NaN, lastEyeZ = Double.NaN;
 
   ViewerState(UUID world, int limit) {
+    this(world, limit, new ChunkPrivacy());
+  }
+
+  ViewerState(UUID world, int limit, ChunkPrivacy terrain) {
+    this.terrain = terrain;
     this.world = world;
     pending = new PendingUpdates<>(limit);
   }
 
   void resetBlocks() {
+    terrain.clear();
     pending.clear();
     effects.clear();
     knownChanges.clear();
@@ -54,6 +62,7 @@ final class ViewerState {
     packetInvisible.clear();
     presentationEntities.clear();
     knownEntities.clear();
+    virtual.clear();
     awaitingWorld = true;
   }
 

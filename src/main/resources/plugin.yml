@@ -3,7 +3,7 @@ version: '${project.version}'
 main: cn.simpmc.antiesp.AntiEspPlugin
 api-version: '1.21.11'
 author: SimpMC
-description: 登录即保护，阻止旁观和隐身实体同步，过滤玩家遮挡与方块更新
+description: 全实体视线过滤，保护初始区块及隐藏区域的后续更新
 depend: [packetevents]
 softdepend: [Citizens, DecentHolograms, ajLeaderboards, SimpMC-BedWars, SkinsRestorer]
 commands:
@@ -16,5 +16,5 @@ permissions:
   simpmc.antiesp.admin:
     default: op
   simpmc.antiesp.bypass:
-    description: 绕过普通玩家遮挡和方块更新过滤；不能绕过旁观或隐身实体保护（OP 默认不拥有）
+    description: 绕过普通实体遮挡和区块保护；不能绕过旁观或隐身实体保护（OP 默认不拥有）
     default: false
