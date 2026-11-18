@@ -1,0 +1,8 @@
+# 本分支使用兼容 Java 25 的 1.8.8 / v1_8_R3 核心与 PacketEvents 2.14.0。
+# 不提供绕过或排除世界，所有连接都保护。修改配置后重启。
+blocks:
+  # 每玩家每 tick 的扫描数量与耗时目标上限。
+  checks-per-tick: 8192
+  max-work-micros-per-player: 1500
+  max-chunks-per-player: 512
+  max-pending-tiles-per-player: 8192

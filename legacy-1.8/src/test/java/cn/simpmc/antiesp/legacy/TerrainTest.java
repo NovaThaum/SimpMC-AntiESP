@@ -1,0 +1,132 @@
+package cn.simpmc.antiesp.legacy;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.github.retrooper.packetevents.protocol.world.chunk.*;
+import com.github.retrooper.packetevents.protocol.world.chunk.impl.v1_8.Chunk_v1_8;
+import com.github.retrooper.packetevents.util.Vector3i;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+
+class TerrainTest {
+  private Terrain terrain() {
+    boolean[] opaque = new boolean[4096];
+    opaque[1] = true;
+    return new Terrain(opaque, 16, 256);
+  }
+
+  private Column column(boolean full) {
+    BaseChunk[] sections = new BaseChunk[16];
+    Chunk_v1_8 s = new Chunk_v1_8(true);
+    sections[0] = s;
+    s.set(2, 2, 2, 56 << 4);
+    s.getBlockLight().set(2, 2, 2, 14);
+    s.getSkyLight().set(2, 2, 2, 15);
+    return new Column(0, 0, full, sections, new TileEntity[0], new byte[256]);
+  }
+
+  @Test
+  void firstChunkMasksOreAirAndBothLights() {
+    Terrain t = terrain();
+    Column out = t.accept(column(true), true);
+    assertEquals(16, out.getChunks()[0].getBlockId(2, 2, 2));
+    assertEquals(16, out.getChunks()[0].getBlockId(3, 2, 2));
+    assertEquals(16, out.getChunks()[15].getBlockId(3, 2, 2));
+    Chunk_v1_8 s = (Chunk_v1_8) out.getChunks()[0];
+    assertEquals(0, s.getSkyLight().get(2, 2, 2));
+    assertEquals(0, s.getBlockLight().get(2, 2, 2));
+    assertEquals(0, out.getTileEntities().length);
+  }
+
+  @Test
+  void originalSectionNotMutated() {
+    Column original = column(true);
+    terrain().accept(original, true);
+    assertEquals(56 << 4, original.getChunks()[0].getBlockId(2, 2, 2));
+    assertEquals(14, ((Chunk_v1_8) original.getChunks()[0]).getBlockLight().get(2, 2, 2));
+  }
+
+  @Test
+  void partialChunkDoesNotEraseOtherSections() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    Column partial = column(false);
+    t.accept(partial, true);
+    assertEquals(56 << 4, t.chunks.get(0L).real[(2 << 8) | (2 << 4) | 2]);
+    assertNotNull(t.chunks.get(0L));
+  }
+
+  @Test
+  void hiddenLatestUpdateDoesNotChangeDeliveredCopy() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    Vector3i p = new Vector3i(2, 2, 2);
+    t.block(p, 14 << 4);
+    t.block(p, 133 << 4);
+    assertEquals(133 << 4, t.chunks.get(0L).real[Terrain.index(p)]);
+    assertEquals(16, t.chunks.get(0L).shown[Terrain.index(p)]);
+  }
+
+  @Test
+  void completeResendStartsMaskedAgain() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    t.chunks.get(0L).shown[0] = 56 << 4;
+    assertEquals(16, t.accept(column(true), true).getChunks()[0].getBlockId(0, 0, 0));
+  }
+
+  @Test
+  void rangeAndUnknownChunksFailClosed() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    t.camera(2.5, 2.5, 2.5, 2);
+    assertTrue(t.visible(3, 2, 2));
+    assertFalse(t.visible(80, 2, 2));
+    assertTrue(t.opaque(32, 2, 2));
+  }
+
+  @Test
+  void wallOccludesTargetAndOpeningRestoresRay() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    t.camera(2.5, 2.5, 2.5, 2);
+    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) t.block(new Vector3i(4, y, z), 16);
+    assertFalse(t.visible(6, 2, 2));
+    t.block(new Vector3i(4, 2, 2), 0);
+    assertTrue(t.visible(6, 2, 2));
+  }
+
+  @Test
+  void unloadAndWorldResetRemoveSnapshotsAndWork() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    t.unload(0, 0);
+    assertTrue(t.chunks.isEmpty());
+    t.accept(column(true), true);
+    t.clear();
+    assertTrue(t.chunks.isEmpty());
+    assertTrue(t.priority.isEmpty());
+  }
+
+  @Test
+  void capacityNeverEvictsAndRevealsUnknownTerrain() {
+    Terrain t = terrain();
+    for (int x = 0; x < 16; x++)
+      t.accept(
+          new Column(x, 0, true, column(true).getChunks(), new TileEntity[0], new byte[256]), true);
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            t.accept(
+                new Column(16, 0, true, column(true).getChunks(), new TileEntity[0], new byte[256]),
+                true));
+    assertEquals(16, t.chunks.size());
+  }
+
+  @Test
+  void rayRejectsNonFiniteAndAllowsTargetSurface() {
+    assertFalse(VoxelRay.clear(Double.NaN, 0, 0, 2, 0, 0, false, (x, y, z) -> false));
+    assertTrue(VoxelRay.clear(.5, .5, .5, 2.5, .5, .5, true, (x, y, z) -> x == 2));
+    assertFalse(VoxelRay.clear(.5, .5, .5, 2.5, .5, .5, false, (x, y, z) -> x == 2));
+  }
+}

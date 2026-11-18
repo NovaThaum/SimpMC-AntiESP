@@ -1,0 +1,13 @@
+name: SimpMC-AntiESP
+version: '${project.version}'
+main: cn.simpmc.antiesp.legacy.LegacyPlugin
+author: SimpMC
+depend: [packetevents]
+description: Entity and terrain privacy for Spigot 1.8.8 (v1_8_R3)
+commands:
+  antiesp:
+    description: Show legacy protection status
+    permission: simpmc.antiesp.admin
+permissions:
+  simpmc.antiesp.admin:
+    default: op
