@@ -9,6 +9,42 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class TerrainTest {
+  @Test
+  void skyRayClippingKeepsTheSameVisibilityAsFullTraversal() {
+    Terrain baseline = terrain(), optimized = terrain();
+    baseline.camera(2.5, 2.5, 2.5, 2);
+    optimized.camera(2.5, 2.5, 2.5, 2);
+    baseline.accept(column(true), true);
+    optimized.accept(column(true), true);
+    for (int y = 0; y < 16; y++)
+      for (int z = 0; z < 16; z++) {
+        baseline.block(new Vector3i(4, y, z), 16);
+        optimized.block(new Vector3i(4, y, z), 16);
+      }
+    optimized.source =
+        new LegacyPlugin.Frame(UUID.randomUUID(), 1, 2.5, 2.5, 2.5, 2, 16, Map.of(), Map.of());
+    for (int x = 0; x < 16; x += 3)
+      for (int y = 0; y < 256; y += 7)
+        for (int z = 0; z < 16; z += 3)
+          assertEquals(
+              baseline.visible(x, y, z), optimized.visible(x, y, z), x + "," + y + "," + z);
+  }
+
+  @Test
+  void visibleDistantAirAndBlockAreCorrectInFirstOutputWithoutRecovery() {
+    Terrain t = terrain();
+    t.camera(1.5, 81.62, .5, 2);
+    BaseChunk[] near = new Chunk_v1_8[16];
+    t.accept(new Column(0, 0, true, near, new TileEntity[0], new byte[256]), true);
+    BaseChunk[] far = new Chunk_v1_8[16];
+    far[5] = new Chunk_v1_8(true);
+    far[5].set(1, 1, 12, 41 << 4);
+    t.accept(new Column(0, 1, true, far, new TileEntity[0], new byte[256]), true);
+    Column output = t.classify(0, 1, true, far);
+    assertEquals(41 << 4, output.getChunks()[5].getBlockId(1, 1, 12));
+    assertEquals(0, output.getChunks()[5].getBlockId(2, 2, 12));
+  }
+
   private Terrain terrain() {
     boolean[] opaque = new boolean[4096];
     opaque[1] = true;

@@ -26,6 +26,21 @@ import org.bukkit.World;
 import org.junit.jupiter.api.*;
 
 class ChunkPrivacyTest {
+  @Test
+  void firstChunkDoesNotUseTwentyFourBlockRadiusForVisibleAir() {
+    ChunkPrivacy privacy = new ChunkPrivacy(value -> value != 0);
+    privacy.camera(1.5, 1.62, 1.5, 3);
+    BaseChunk section = new Chunk_v1_18(VERSION);
+    section.set(0, 0, 0, 0);
+    // Same column, 30 blocks above the eye: inside view range and unobstructed.
+    BaseChunk upper = new Chunk_v1_18(VERSION);
+    upper.set(0, 0, 0, 0);
+    Column masked =
+        privacy.mask(
+            new Column(0, 0, true, new BaseChunk[] {section, upper}, new TileEntity[0]), 0);
+    assertEquals(0, masked.getChunks()[1].getBlockId(1, 15, 1));
+  }
+
   private static PacketEventsAPI<?> previous;
   private static final ClientVersion VERSION = ClientVersion.V_1_21_11;
 

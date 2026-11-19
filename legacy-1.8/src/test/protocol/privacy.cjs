@@ -23,10 +23,14 @@ async function main(){
  await cmd('fill -16 79 -16 32 79 16 stone');await cmd('fill -16 80 -16 32 90 16 air');
  await cmd('fill 4 80 -16 4 90 16 stone');await cmd('fill 8 80 2 10 82 4 stone');await cmd('setblock 9 81 3 diamond_ore');
  await cmd('fill 8 80 6 10 82 8 stone');await cmd('setblock 9 81 7 air');
- await cmd('fill 8 80 -4 10 82 -2 stone');await cmd('setblock 9 81 -3 standing_sign');await cmd('setworldspawn 1 80 0');
+ await cmd('fill 8 80 -4 10 82 -2 stone');await cmd('setblock 9 81 -3 standing_sign');await cmd('setblock 1 81 28 air');await cmd('setblock 1 81 44 gold_block');await cmd('setworldspawn 1 80 0');
  const a=bot('LegacyViewer'),b=bot('LegacyTarget');await wait(()=>a.id!==undefined&&b.id!==undefined,'logins');
  await cmd('gamemode 1 LegacyViewer');await cmd('gamemode 1 LegacyTarget');await cmd('tp LegacyViewer 1.5 80 0.5');await cmd('tp LegacyTarget 7.5 80 0.5');
  await wait(()=>a.initial.has('0,0'),'initial chunk');await sleep(1000);
+ await wait(()=>a.initial.has('0,2'),'distant initial chunk');
+ assert.equal(a.initial.get('0,2').getBlockStateId(new Vec3(1,81,12)),41<<4);
+ assert.equal(a.initial.get('0,2').getBlockStateId(new Vec3(2,82,12)),0);
+ console.log('PASS visible block and air 44 blocks away (no 24/32 cutoff) correct in FIRST chunk, without moving');
  assert.equal(a.initial.get('0,0').getBlockStateId(new Vec3(9,81,3)),16);assert.equal(a.at(9,81,3),16);assert.equal(a.at(9,81,7),16);
  assert(!a.packets.some(p=>p.name==='update_sign'&&p.data.location?.x===9&&p.data.location?.y===81));assert(!a.packets.some(p=>p.name==='map_chunk_bulk'));
  console.log('PASS initial hidden ore, enclosed air, sign text and bulk protection');
@@ -37,9 +41,12 @@ async function main(){
  await cmd('fill 4 80 -16 4 90 16 air');await wait(()=>a.present.has(b.id),'player restored');
  await wait(()=>a.packets.some(p=>p.name==='spawn_entity_living'&&p.data.x===240),'zombie restored');await wait(()=>a.packets.some(p=>p.name==='spawn_entity'&&p.data.x===240),'item restored');await wait(()=>a.at(7,81,5)===(41<<4),'gold restored');
  console.log('PASS entities and latest block restored');
+ await wait(()=>b.present.has(a.id),'reverse player restored');
+ for(let cycle=0;cycle<3;cycle++){await cmd('fill 4 80 -16 4 90 16 stone');await wait(()=>!a.present.has(b.id)&&!b.present.has(a.id),'both players hidden '+cycle);await cmd('fill 4 80 -16 4 90 16 air');await wait(()=>a.present.has(b.id)&&b.present.has(a.id),'both players restored '+cycle);}
+ console.log('PASS repeated bidirectional entity hide/restore (3 cycles)');
  await cmd('setblock 8 81 3 air');await wait(()=>a.at(9,81,3)===(56<<4),'ore restored');await cmd('setblock 8 81 -3 air');await wait(()=>a.packets.some(p=>p.name==='update_sign'&&p.data.location?.x===9&&p.data.location?.y===81),'sign restored');console.log('PASS initial ore and sign recovered');
  await cmd('fill 4 80 -16 4 90 16 stone');await wait(()=>!a.present.has(b.id),'hidden again');await cmd('setblock 7 81 5 emerald_block');await sleep(800);assert.notEqual(a.at(7,81,5),133<<4);console.log('PASS previously visible terrain stops receiving hidden updates');
- const before=a.counts.get('0,0');await cmd('tp LegacyViewer 160.5 80 0.5');await sleep(1200);await cmd('tp LegacyViewer 1.5 80 0.5');await wait(()=>a.counts.get('0,0')>before,'full reload');assert.notEqual(a.at(7,81,5),133<<4);assert(!a.failed&&!b.failed);console.log('PASS full reload protected');
+ const before=a.counts.get('0,0');await cmd('tp LegacyViewer 160.5 80 0.5');await wait(()=>a.chunks.has('10,0')&&!a.chunks.has('0,0'),'far chunks loaded and home unloaded');await cmd('tp LegacyViewer 1.5 80 0.5');await wait(()=>a.counts.get('0,0')>before,'full reload');assert.notEqual(a.at(7,81,5),133<<4);assert(!a.failed&&!b.failed);console.log('PASS full reload protected');
  console.log('ALL LEGACY PRIVACY CHECKS PASSED');
 }
-main().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{clients.forEach(c=>c.end());await sleep(500);});
+main().catch(async e=>{console.error(e);process.exitCode=1;}).finally(async()=>{clients.forEach(c=>c.end());await sleep(500);});

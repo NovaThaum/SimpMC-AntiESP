@@ -8,7 +8,7 @@ import com.github.retrooper.packetevents.wrapper.play.server.*;
 import java.util.*;
 import java.util.function.Consumer;
 
-/** All access is under the connection monitor. No Bukkit access on Netty threads. */
+/** Owned by the connection serial worker. Reads only immutable Bukkit snapshots. */
 final class Terrain {
   static final int STONE = 16; // protocol 47: block ID << 4 | legacy data
   final LinkedHashMap<Long, Slice> chunks = new LinkedHashMap<Long, Slice>();
@@ -16,8 +16,10 @@ final class Terrain {
   final LinkedHashSet<Vector3i> priority = new LinkedHashSet<Vector3i>();
   final boolean[] opacity;
   final int limit, tileLimit;
+  LegacyPlugin.Frame source;
   double x, y, z;
   int range = 2, cursor;
+  int ceiling;
 
   Terrain(boolean[] opacity, int limit, int tileLimit) {
     this.opacity = opacity;
@@ -34,6 +36,7 @@ final class Terrain {
     tiles.clear();
     priority.clear();
     cursor = 0;
+    ceiling = 0;
   }
 
   void unload(int x, int z) {
@@ -91,6 +94,9 @@ final class Terrain {
       for (int i = 0; i < 4096; i++) {
         int xx = i & 15, yy = i >> 8, zz = (i >> 4) & 15, index = s * 4096 + i;
         slice.real[index] = section == null ? 0 : section.getBlockId(xx, yy, zz);
+        int type = slice.real[index] >> 4;
+        if (type >= 0 && type < opacity.length && opacity[type])
+          ceiling = Math.max(ceiling, (index >> 8) + 1);
         slice.shown[index] = STONE;
         slice.block[index] =
             section == null ? 0 : (byte) ((Chunk_v1_8) section).getBlockLight().get(xx, yy, zz);
@@ -110,10 +116,35 @@ final class Terrain {
     return slice.output(column.isFullChunk(), sections);
   }
 
+  /** Classify the complete outgoing column before any byte is sent; no radius/budget mask. */
+  Column classify(int cx, int cz, boolean full, BaseChunk[] incoming) {
+    Slice t = chunks.get(key(cx, cz));
+    BitSet sections = new BitSet(16);
+    for (int s = 0; s < 16; s++) {
+      if (!full && (s >= incoming.length || incoming[s] == null)) continue;
+      sections.set(s);
+      for (int local = 0; local < 4096; local++) {
+        int i = s * 4096 + local,
+            bx = cx * 16 + (local & 15),
+            by = i >> 8,
+            bz = cz * 16 + ((local >> 4) & 15);
+        if (visible(bx, by, bz)) {
+          t.shown[i] = t.real[i];
+          t.shownBlock[i] = t.block[i];
+          t.shownSky[i] = t.sky[i];
+        }
+      }
+    }
+    return t.output(full, sections);
+  }
+
   void block(Vector3i p, int state) {
     Slice t = chunks.get(key(p.getX() >> 4, p.getZ() >> 4));
     if (t == null || p.getY() < 0 || p.getY() > 255) return;
     t.real[index(p)] = state;
+    int type = state >> 4;
+    if (type >= 0 && type < opacity.length && opacity[type])
+      ceiling = Math.max(ceiling, p.getY() + 1);
     // A replaced tile must not replay old NBT later.
     tiles.remove(p);
     t.scan = ((Math.max(0, Math.min(255, p.getY())) >> 4) * 4096);
@@ -135,8 +166,13 @@ final class Terrain {
   boolean opaque(int x, int y, int z) {
     if (y < 0 || y > 255) return false;
     Slice t = chunks.get(key(x >> 4, z >> 4));
-    if (t == null) return true;
-    int id = t.real[(y << 8) | ((z & 15) << 4) | (x & 15)] >> 4;
+    int id;
+    if (t == null) {
+      org.bukkit.ChunkSnapshot snapshot =
+          source == null ? null : source.chunks().get(key(x >> 4, z >> 4));
+      if (snapshot == null) return true;
+      id = snapshot.getBlockTypeId(x & 15, y, z & 15);
+    } else id = t.real[(y << 8) | ((z & 15) << 4) | (x & 15)] >> 4;
     return id < 0 || id >= opacity.length || opacity[id];
   }
 
@@ -145,10 +181,9 @@ final class Terrain {
   }
 
   boolean visible(int bx, int by, int bz) {
-    if (by < 0
-        || by > 255
-        || Math.abs(bx + .5 - x) > range * 16
-        || Math.abs(bz + .5 - z) > range * 16) return false;
+    // The server already selected the columns sent to this connection. Do not add
+    // another block-distance cutoff inside a legitimately delivered column.
+    if (by < 0 || by > 255) return false;
     if (opaque(bx - 1, by, bz)
         && opaque(bx + 1, by, bz)
         && opaque(bx, by - 1, bz)
@@ -166,7 +201,36 @@ final class Terrain {
   }
 
   private boolean ray(double bx, double by, double bz) {
-    return VoxelRay.clear(x, y, z, bx, by, bz, true, this::opaque);
+    double sx = x, sy = y, sz = z;
+    if (source != null && knownLine(bx, bz)) {
+      double top = Math.max(ceiling, source.ceiling()) + .001;
+      if (sy >= top && by >= top) return true;
+      if (by > top && sy < top) {
+        double t = (top - sy) / (by - sy);
+        bx = sx + (bx - sx) * t;
+        bz = sz + (bz - sz) * t;
+        by = top;
+      } else if (sy > top && by < top) {
+        double t = (sy - top) / (sy - by);
+        sx = sx + (bx - sx) * t;
+        sz = sz + (bz - sz) * t;
+        sy = top;
+      }
+    }
+    return VoxelRay.clear(sx, sy, sz, bx, by, bz, true, this::opaque);
+  }
+
+  private boolean knownLine(double ex, double ez) {
+    return VoxelRay.clear(
+        x / 16,
+        .5,
+        z / 16,
+        ex / 16,
+        .5,
+        ez / 16,
+        false,
+        (cx, cy, cz) ->
+            !chunks.containsKey(key(cx, cz)) && !source.chunks().containsKey(key(cx, cz)));
   }
 
   void recover(Consumer<PacketWrapper<?>> send, int checks, long deadline) {

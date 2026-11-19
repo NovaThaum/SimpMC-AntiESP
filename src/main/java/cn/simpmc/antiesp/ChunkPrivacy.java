@@ -171,10 +171,8 @@ final class ChunkPrivacy {
         int index = section * 4096 + local;
         BlockPos pos = terrain.position(index);
         // Centre-only initial check is conservative. Corner exposure is recovered on the tick.
-        double dx = pos.x() + .5 - eyeX, dy = pos.y() + .5 - eyeY, dz = pos.z() + .5 - eyeZ;
         boolean visible =
-            dx * dx + dy * dy + dz * dz <= 24 * 24
-                && inRange(pos)
+            inRange(pos)
                 && !enclosed(pos)
                 && VoxelRay.clear(
                     eyeX, eyeY, eyeZ, pos.x() + .5, pos.y() + .5, pos.z() + .5, true, this::opaque);
