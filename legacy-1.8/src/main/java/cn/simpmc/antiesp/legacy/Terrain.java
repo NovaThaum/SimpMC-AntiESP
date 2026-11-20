@@ -7,18 +7,19 @@ import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.server.*;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 /** Owned by the connection serial worker. Reads only immutable Bukkit snapshots. */
 final class Terrain {
-  static final int STONE = 16; // protocol 47: block ID << 4 | legacy data
   final LinkedHashMap<Long, Slice> chunks = new LinkedHashMap<Long, Slice>();
   final Map<Vector3i, PacketWrapper<?>> tiles = new LinkedHashMap<Vector3i, PacketWrapper<?>>();
-  final LinkedHashSet<Vector3i> priority = new LinkedHashSet<Vector3i>();
+  final LinkedHashSet<Vector3i> pending = new LinkedHashSet<Vector3i>();
   final boolean[] opacity;
   final int limit, tileLimit;
+  final int pendingLimit = 32768;
   LegacyPlugin.Frame source;
   double x, y, z;
-  int range = 2, cursor;
+  int range = 2;
   int ceiling;
 
   Terrain(boolean[] opacity, int limit, int tileLimit) {
@@ -34,45 +35,21 @@ final class Terrain {
   void clear() {
     chunks.clear();
     tiles.clear();
-    priority.clear();
-    cursor = 0;
+    pending.clear();
     ceiling = 0;
   }
 
   void unload(int x, int z) {
     chunks.remove(key(x, z));
     tiles.keySet().removeIf(p -> (p.getX() >> 4) == x && (p.getZ() >> 4) == z);
-    priority.removeIf(p -> (p.getX() >> 4) == x && (p.getZ() >> 4) == z);
+    pending.removeIf(p -> (p.getX() >> 4) == x && (p.getZ() >> 4) == z);
   }
 
   void camera(double x, double y, double z, int range) {
-    if ((int) Math.floor(this.x) != (int) Math.floor(x)
-        || (int) Math.floor(this.y) != (int) Math.floor(y)
-        || (int) Math.floor(this.z) != (int) Math.floor(z))
-      seed((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
     this.x = x;
     this.y = y;
     this.z = z;
     this.range = range;
-  }
-
-  void seed(int x, int y, int z) {
-    for (int dx = -3; dx <= 3; dx++)
-      for (int dy = -3; dy <= 3; dy++)
-        for (int dz = -3; dz <= 3; dz++) enqueue(new Vector3i(x + dx, y + dy, z + dz));
-  }
-
-  void enqueue(Vector3i p) {
-    if (p.getY() >= 0 && p.getY() < 256 && priority.size() < 16384) priority.add(p);
-  }
-
-  void neighbors(int x, int y, int z) {
-    enqueue(new Vector3i(x - 1, y, z));
-    enqueue(new Vector3i(x + 1, y, z));
-    enqueue(new Vector3i(x, y - 1, z));
-    enqueue(new Vector3i(x, y + 1, z));
-    enqueue(new Vector3i(x, y, z - 1));
-    enqueue(new Vector3i(x, y, z + 1));
   }
 
   Column accept(Column column, boolean sky) {
@@ -86,70 +63,49 @@ final class Terrain {
       slice = new Slice(column.getX(), column.getZ(), sky, column.getBiomeDataBytes());
     } else slice = old;
     BaseChunk[] incoming = column.getChunks();
-    BitSet sections = new BitSet(16);
     for (int s = 0; s < 16; s++) {
       BaseChunk section = s < incoming.length ? incoming[s] : null;
       if (section == null && !column.isFullChunk()) continue;
-      sections.set(s);
       for (int i = 0; i < 4096; i++) {
         int xx = i & 15, yy = i >> 8, zz = (i >> 4) & 15, index = s * 4096 + i;
-        slice.real[index] = section == null ? 0 : section.getBlockId(xx, yy, zz);
+        slice.real[index] = (char) (section == null ? 0 : section.getBlockId(xx, yy, zz));
         int type = slice.real[index] >> 4;
         if (type >= 0 && type < opacity.length && opacity[type])
           ceiling = Math.max(ceiling, (index >> 8) + 1);
-        slice.shown[index] = STONE;
-        slice.block[index] =
-            section == null ? 0 : (byte) ((Chunk_v1_8) section).getBlockLight().get(xx, yy, zz);
-        slice.sky[index] =
-            section == null
-                ? (byte) (sky ? 15 : 0)
-                : (byte)
-                    (sky && ((Chunk_v1_8) section).getSkyLight() != null
-                        ? ((Chunk_v1_8) section).getSkyLight().get(xx, yy, zz)
-                        : 0);
-        slice.shownBlock[index] = 0;
-        slice.shownSky[index] = 0;
       }
     }
     chunks.put(key, slice);
-    seed((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-    return slice.output(column.isFullChunk(), sections);
+    return column;
   }
 
-  /** Classify the complete outgoing column before any byte is sent; no radius/budget mask. */
-  Column classify(int cx, int cz, boolean full, BaseChunk[] incoming) {
-    Slice t = chunks.get(key(cx, cz));
-    BitSet sections = new BitSet(16);
-    for (int s = 0; s < 16; s++) {
-      if (!full && (s >= incoming.length || incoming[s] == null)) continue;
-      sections.set(s);
-      for (int local = 0; local < 4096; local++) {
-        int i = s * 4096 + local,
-            bx = cx * 16 + (local & 15),
-            by = i >> 8,
-            bz = cz * 16 + ((local >> 4) & 15);
-        if (visible(bx, by, bz)) {
-          t.shown[i] = t.real[i];
-          t.shownBlock[i] = t.block[i];
-          t.shownSky[i] = t.sky[i];
-        }
+  /** Partial columns are updates: queue changed coordinates, never forward hidden new states. */
+  void update(Column column) {
+    Slice owner = chunks.get(key(column.getX(), column.getZ()));
+    if (owner == null) return;
+    BaseChunk[] sections = column.getChunks();
+    for (int section = 0; section < Math.min(16, sections.length); section++) {
+      if (sections[section] == null) continue;
+      for (int i = 0; i < 4096; i++) {
+        int xx = i & 15, yy = i >> 8, zz = (i >> 4) & 15;
+        int state = sections[section].getBlockId(xx, yy, zz);
+        if (state != owner.real[section * 4096 + i])
+          block(new Vector3i(column.getX() * 16 + xx, section * 16 + yy, column.getZ() * 16 + zz), state);
       }
     }
-    return t.output(full, sections);
   }
 
   void block(Vector3i p, int state) {
     Slice t = chunks.get(key(p.getX() >> 4, p.getZ() >> 4));
     if (t == null || p.getY() < 0 || p.getY() > 255) return;
-    t.real[index(p)] = state;
+    t.real[index(p)] = (char) state;
     int type = state >> 4;
     if (type >= 0 && type < opacity.length && opacity[type])
       ceiling = Math.max(ceiling, p.getY() + 1);
     // A replaced tile must not replay old NBT later.
     tiles.remove(p);
-    t.scan = ((Math.max(0, Math.min(255, p.getY())) >> 4) * 4096);
-    enqueue(p);
-    neighbors(p.getX(), p.getY(), p.getZ());
+    if (!pending.contains(p) && pending.size() >= pendingLimit)
+      throw new IllegalStateException("Pending block update limit");
+    pending.add(p);
   }
 
   void tile(Vector3i p, PacketWrapper<?> packet) {
@@ -233,49 +189,28 @@ final class Terrain {
             !chunks.containsKey(key(cx, cz)) && !source.chunks().containsKey(key(cx, cz)));
   }
 
-  void recover(Consumer<PacketWrapper<?>> send, int checks, long deadline) {
-    if (chunks.isEmpty()) return;
-    long started = System.nanoTime();
-    long scanDeadline = started + Math.max(0, deadline - started) * 3 / 4;
-    List<Slice> list = new ArrayList<Slice>(chunks.values());
-    Slice t = list.get(Math.floorMod(cursor++, list.size()));
-    Map<Slice, BitSet> changed = new LinkedHashMap<Slice, BitSet>();
-    // Alternate the eye-height region and the whole column to avoid high/low starvation.
-    int eyeSection = Math.max(0, Math.min(15, (int) Math.floor(y) >> 4));
-    for (int n = 0; n < checks && System.nanoTime() < scanDeadline; n++) {
-      int i;
-      Slice target = t;
-      if ((n & 3) != 3 && !priority.isEmpty()) {
-        Iterator<Vector3i> it = priority.iterator();
-        Vector3i p = it.next();
-        it.remove();
-        target = chunks.get(key(p.getX() >> 4, p.getZ() >> 4));
-        if (target == null) continue;
-        i = index(p);
-      } else if ((n & 1) == 0) {
-        int local = t.nearScan++ % (3 * 4096);
-        int section = Math.floorMod(eyeSection - 1 + local / 4096, 16);
-        i = section * 4096 + local % 4096;
-      } else i = (t.scan++ & 65535);
-      int bx = target.x * 16 + (i & 15), by = i >> 8, bz = target.z * 16 + ((i >> 4) & 15);
-      if (!visible(bx, by, bz)) continue;
-      if (target.shown[i] != target.real[i]
-          || target.shownBlock[i] != target.block[i]
-          || target.shownSky[i] != target.sky[i]) {
-        target.shown[i] = target.real[i];
-        target.shownBlock[i] = target.block[i];
-        target.shownSky[i] = target.sky[i];
-        BitSet bits = changed.get(target);
-        if (bits == null) {
-          bits = new BitSet(16);
-          changed.put(target, bits);
-        }
-        bits.set(i >> 12);
-        neighbors(bx, by, bz);
-      }
+  void delivered(Vector3i pos) {
+    pending.remove(pos);
+
+  }
+
+  void recoverBlocks(BiConsumer<Vector3i, Integer> send, int checks, long deadline) {
+    int remaining = Math.min(checks, pending.size());
+    while (remaining-- > 0 && !pending.isEmpty() && System.nanoTime() < deadline) {
+      Vector3i pos = pending.removeFirst();
+      Slice owner = chunks.get(key(pos.getX() >> 4, pos.getZ() >> 4));
+      if (owner == null) continue;
+      if (visible(pos)) {
+        send.accept(pos, (int) owner.real[index(pos)]);
+        delivered(pos);
+      } else pending.addLast(pos);
     }
-    for (Map.Entry<Slice, BitSet> entry : changed.entrySet())
-      send.accept(new WrapperPlayServerChunkData(entry.getKey().output(false, entry.getValue())));
+  }
+
+  void recover(Consumer<PacketWrapper<?>> send, int checks, long deadline) {
+    long started = System.nanoTime();
+    long blockDeadline = started + Math.max(0, deadline - started) * 3 / 4;
+    recoverBlocks((pos, id) -> send.accept(new WrapperPlayServerBlockChange(pos, id)), checks, blockDeadline);
     Iterator<Map.Entry<Vector3i, PacketWrapper<?>>> iterator = tiles.entrySet().iterator();
     int examined = 0;
     List<Map.Entry<Vector3i, PacketWrapper<?>>> deferred =
@@ -287,7 +222,7 @@ final class Terrain {
       if (owner != null
           && p.getY() >= 0
           && p.getY() < 256
-          && owner.shown[index(p)] == owner.real[index(p)]
+          && !pending.contains(p)
           && visible(p)) {
         send.accept(entry.getValue());
         iterator.remove();
@@ -302,36 +237,11 @@ final class Terrain {
 
   static final class Slice {
     final int x, z;
-    final boolean skylight;
-    final byte[] biomes;
-    final int[] real = new int[65536], shown = new int[65536];
-    final byte[] block = new byte[65536],
-        sky = new byte[65536],
-        shownBlock = new byte[65536],
-        shownSky = new byte[65536];
-    int scan, nearScan;
+    final char[] real = new char[65536];
 
     Slice(int x, int z, boolean sky, byte[] biomes) {
       this.x = x;
       this.z = z;
-      this.skylight = sky;
-      this.biomes = biomes == null ? new byte[256] : biomes.clone();
-      Arrays.fill(shown, STONE);
-    }
-
-    Column output(boolean full, BitSet included) {
-      BaseChunk[] sections = new Chunk_v1_8[16];
-      for (int s = included.nextSetBit(0); s >= 0; s = included.nextSetBit(s + 1)) {
-        Chunk_v1_8 section = new Chunk_v1_8(skylight);
-        for (int i = 0; i < 4096; i++) {
-          int xx = i & 15, yy = i >> 8, zz = (i >> 4) & 15, k = s * 4096 + i;
-          section.set(xx, yy, zz, shown[k]);
-          section.getBlockLight().set(xx, yy, zz, shownBlock[k]);
-          if (skylight) section.getSkyLight().set(xx, yy, zz, shownSky[k]);
-        }
-        sections[s] = section;
-      }
-      return new Column(x, z, full, sections, new TileEntity[0], full ? biomes.clone() : null);
     }
   }
 }

@@ -3,7 +3,7 @@ version: '${project.version}'
 main: cn.simpmc.antiesp.legacy.LegacyPlugin
 author: SimpMC
 depend: [packetevents]
-description: Entity and terrain privacy for Spigot 1.8.8 (v1_8_R3)
+description: Entity and hidden-update filtering; real initial terrain on Spigot 1.8.8
 commands:
   antiesp:
     description: Show legacy protection status

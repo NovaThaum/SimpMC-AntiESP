@@ -40,7 +40,7 @@ class TerrainTest {
     far[5] = new Chunk_v1_8(true);
     far[5].set(1, 1, 12, 41 << 4);
     t.accept(new Column(0, 1, true, far, new TileEntity[0], new byte[256]), true);
-    Column output = t.classify(0, 1, true, far);
+    Column output = t.accept(new Column(0, 1, true, far, new TileEntity[0], new byte[256]), true);
     assertEquals(41 << 4, output.getChunks()[5].getBlockId(1, 1, 12));
     assertEquals(0, output.getChunks()[5].getBlockId(2, 2, 12));
   }
@@ -62,15 +62,17 @@ class TerrainTest {
   }
 
   @Test
-  void firstChunkMasksOreAirAndBothLights() {
+  void firstChunkPreservesOreAirAndBothLightsWithoutReplacements() {
     Terrain t = terrain();
-    Column out = t.accept(column(true), true);
-    assertEquals(16, out.getChunks()[0].getBlockId(2, 2, 2));
-    assertEquals(16, out.getChunks()[0].getBlockId(3, 2, 2));
-    assertEquals(16, out.getChunks()[15].getBlockId(3, 2, 2));
+    Column original = column(true);
+    Column out = t.accept(original, true);
+    assertSame(original, out);
+    assertEquals(56 << 4, out.getChunks()[0].getBlockId(2, 2, 2));
+    assertEquals(0, out.getChunks()[0].getBlockId(3, 2, 2));
+    assertNull(out.getChunks()[15]);
     Chunk_v1_8 s = (Chunk_v1_8) out.getChunks()[0];
-    assertEquals(0, s.getSkyLight().get(2, 2, 2));
-    assertEquals(0, s.getBlockLight().get(2, 2, 2));
+    assertEquals(15, s.getSkyLight().get(2, 2, 2));
+    assertEquals(14, s.getBlockLight().get(2, 2, 2));
     assertEquals(0, out.getTileEntities().length);
   }
 
@@ -93,22 +95,40 @@ class TerrainTest {
   }
 
   @Test
+  void partialUpdateQueuesChangedCoordinatesAndKeepsOriginalPacketUntouched() {
+    Terrain t = terrain();
+    Column original = column(true);
+    t.accept(original, true);
+    Column partial = column(false);
+    partial.getChunks()[0].set(2, 2, 2, 133 << 4);
+    t.update(partial);
+    Vector3i pos = new Vector3i(2, 2, 2);
+    assertEquals(133 << 4, t.chunks.get(0L).real[Terrain.index(pos)]);
+    assertTrue(t.pending.contains(pos));
+    assertEquals(56 << 4, original.getChunks()[0].getBlockId(2, 2, 2));
+    assertEquals(133 << 4, partial.getChunks()[0].getBlockId(2, 2, 2));
+  }
+
+  @Test
   void hiddenLatestUpdateDoesNotChangeDeliveredCopy() {
     Terrain t = terrain();
-    t.accept(column(true), true);
+    Column original = column(true);
+    t.accept(original, true);
     Vector3i p = new Vector3i(2, 2, 2);
     t.block(p, 14 << 4);
     t.block(p, 133 << 4);
     assertEquals(133 << 4, t.chunks.get(0L).real[Terrain.index(p)]);
-    assertEquals(16, t.chunks.get(0L).shown[Terrain.index(p)]);
+    assertEquals(56 << 4, original.getChunks()[0].getBlockId(2, 2, 2));
+    assertTrue(t.pending.contains(p));
   }
 
   @Test
-  void completeResendStartsMaskedAgain() {
+  void completeResendContainsRealStatesAgain() {
     Terrain t = terrain();
     t.accept(column(true), true);
-    t.chunks.get(0L).shown[0] = 56 << 4;
-    assertEquals(16, t.accept(column(true), true).getChunks()[0].getBlockId(0, 0, 0));
+    t.block(new Vector3i(0, 0, 0), 56 << 4);
+    assertEquals(0, t.accept(column(true), true).getChunks()[0].getBlockId(0, 0, 0));
+    assertTrue(t.pending.isEmpty());
   }
 
   @Test
@@ -133,6 +153,25 @@ class TerrainTest {
   }
 
   @Test
+  void hiddenUpdatesCoalesceAndOnlyLatestStateIsSentAfterWallOpens() {
+    Terrain t = terrain();
+    t.accept(column(true), true);
+    t.camera(2.5, 2.5, 2.5, 2);
+    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) t.block(new Vector3i(4, y, z), 16);
+    Vector3i p = new Vector3i(6, 2, 2);
+    t.block(p, 14 << 4);
+    t.block(p, 133 << 4);
+    Map<Vector3i, Integer> sent = new HashMap<>();
+    t.recoverBlocks(sent::put, 8192, System.nanoTime() + 5_000_000_000L);
+    assertFalse(sent.containsKey(p));
+    sent.clear();
+    t.block(new Vector3i(4, 2, 2), 0);
+    t.recoverBlocks(sent::put, 8192, System.nanoTime() + 5_000_000_000L);
+    assertEquals(133 << 4, sent.get(p));
+    assertFalse(t.pending.contains(p));
+  }
+
+  @Test
   void unloadAndWorldResetRemoveSnapshotsAndWork() {
     Terrain t = terrain();
     t.accept(column(true), true);
@@ -141,7 +180,7 @@ class TerrainTest {
     t.accept(column(true), true);
     t.clear();
     assertTrue(t.chunks.isEmpty());
-    assertTrue(t.priority.isEmpty());
+    assertTrue(t.pending.isEmpty());
   }
 
   @Test

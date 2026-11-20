@@ -68,7 +68,7 @@ public final class LegacyPlugin extends JavaPlugin implements Listener {
     for (Player p : Bukkit.getOnlinePlayers()) publish(p, p.getEyeLocation());
     Bukkit.getScheduler().runTaskTimer(this, this::tick, 1, 1);
     getLogger()
-        .info("1.8.8 async visibility: classify before sending; no distance placeholder sphere.");
+        .info("1.8.8 async visibility: real initial chunks; filter hidden subsequent updates.");
   }
 
   Connection connection(UUID id) {

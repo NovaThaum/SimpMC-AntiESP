@@ -15,8 +15,17 @@ final class SerialWork {
   }
 
   synchronized boolean submit(Runnable task) {
+    return submit(task, false);
+  }
+
+  synchronized boolean submitMaintenance(Runnable task) {
+    return submit(task, true);
+  }
+
+  private boolean submit(Runnable task, boolean maintenance) {
     if (closed || pending.size() >= 2048) return false;
-    pending.add(task);
+    if (maintenance) pending.addFirst(task);
+    else pending.addLast(task);
     if (!running) {
       running = true;
       try {
@@ -31,6 +40,7 @@ final class SerialWork {
   }
 
   private void drain() {
+    int processed = 0;
     for (; ; ) {
       Runnable task;
       synchronized (this) {
@@ -44,6 +54,21 @@ final class SerialWork {
         task.run();
       } catch (Throwable error) {
         /* Each task owns failure and buffer cleanup. */
+      }
+      if (++processed >= 32) {
+        synchronized (this) {
+          if (pending.isEmpty()) {
+            running = false;
+            return;
+          }
+          try {
+            executor.execute(this::drain);
+            return;
+          } catch (RejectedExecutionException ex) {
+            // Shutdown or a full executor must not strand retained packet buffers.
+            processed = 0;
+          }
+        }
       }
     }
   }

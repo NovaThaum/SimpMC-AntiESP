@@ -1,5 +1,8 @@
 # SimpMC-AntiESP
 
+当前远端分支为 **1.8**。请使用 [legacy-1.8/README.md](legacy-1.8/README.md) 中的 Java 25 构建与安装步骤，成品版本为 `1.1.2-1.8-SNAPSHOT`；首次区块发送真实地形，不再使用石头占位。Paper 1.21.11 请切换远端 `1.21.11` 分支。下文为根目录保留的 Paper 历史说明，不代表此分支 legacy 成品的当前行为。
+
+
 需要 **1.8.8 + Java 25** 时，使用独立的 [legacy-1.8 构建](legacy-1.8/README.md)。它要求 `v1_8_R3` 核心，兼容范围、验证结果和限制见该目录；根目录仍构建 Paper 1.21.11 版本。
 
 作者：**SimpMC**。平台：**Paper 1.21.11 / Java 21+**，前置：**PacketEvents 2.14.0**。当前版本 `1.1.0-SNAPSHOT`。

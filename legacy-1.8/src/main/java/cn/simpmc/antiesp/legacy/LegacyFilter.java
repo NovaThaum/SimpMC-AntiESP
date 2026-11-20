@@ -85,14 +85,6 @@ final class LegacyFilter extends PacketListenerAbstract {
         () -> {
           try {
             if (c.closed || c.failed) return;
-            if (c.frame == null
-                && (copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA
-                    || copy.getPacketType() == PacketType.Play.Server.MAP_CHUNK_BULK)) {
-              long end = System.nanoTime() + 2_000_000_000L;
-              while (c.frame == null && !c.closed && System.nanoTime() < end)
-                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
-              if (c.frame == null) throw new IllegalStateException("No observer snapshot");
-            }
             boolean chunk =
                 copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA
                     || copy.getPacketType() == PacketType.Play.Server.MAP_CHUNK_BULK;
@@ -157,17 +149,19 @@ final class LegacyFilter extends PacketListenerAbstract {
           c.terrain.unload(col.getX(), col.getZ());
           return;
         }
+        if (!col.isFullChunk()) {
+          plugin.changed(c, col.getX(), col.getZ());
+          c.terrain.update(col);
+          e.setCancelled(true);
+          return;
+        }
         boolean sky = hasSky(col.getChunks());
         c.terrain.accept(col, sky);
-        packet.setColumn(
-            c.terrain.classify(col.getX(), col.getZ(), col.isFullChunk(), col.getChunks()));
-        e.markForReEncode(true);
         return;
       }
       if (type == PacketType.Play.Server.MAP_CHUNK_BULK) {
         WrapperPlayServerChunkDataBulk packet = new WrapperPlayServerChunkDataBulk(e);
-        // Convert to individual sanitized columns; never forward original bulk bytes.
-        e.setCancelled(true);
+        // Capture independently; forward the real bulk packet without replacing cells.
         for (int i = 0; i < packet.getX().length; i++) {
           c.terrain.accept(
               new Column(
@@ -179,35 +173,35 @@ final class LegacyFilter extends PacketListenerAbstract {
                   packet.getBiomeData()[i]),
               hasSky(packet.getChunks()[i]));
         }
-        for (int i = 0; i < packet.getX().length; i++) {
-          BaseChunk[] sections = packet.getChunks()[i];
-          Column col =
-              new Column(
-                  packet.getX()[i],
-                  packet.getZ()[i],
-                  true,
-                  sections,
-                  new TileEntity[0],
-                  packet.getBiomeData()[i]);
-          Column masked = c.terrain.classify(col.getX(), col.getZ(), true, sections);
-          e.getUser().sendPacketSilently(new WrapperPlayServerChunkData(masked));
-        }
         return;
       }
       if (type == PacketType.Play.Server.BLOCK_CHANGE) {
         WrapperPlayServerBlockChange p = new WrapperPlayServerBlockChange(e);
         plugin.changed(c, p.getBlockPosition().getX() >> 4, p.getBlockPosition().getZ() >> 4);
         c.terrain.block(p.getBlockPosition(), p.getBlockId());
-        e.setCancelled(true);
+        if (c.ready && c.terrain.visible(p.getBlockPosition())) c.terrain.delivered(p.getBlockPosition());
+        else e.setCancelled(true);
         return;
       }
       if (type == PacketType.Play.Server.MULTI_BLOCK_CHANGE) {
-        for (WrapperPlayServerMultiBlockChange.EncodedBlock b :
-            new WrapperPlayServerMultiBlockChange(e).getBlocks()) {
-          plugin.changed(c, b.getX() >> 4, b.getZ() >> 4);
-          c.terrain.block(new Vector3i(b.getX(), b.getY(), b.getZ()), b.getBlockId());
+        WrapperPlayServerMultiBlockChange packet = new WrapperPlayServerMultiBlockChange(e);
+        for (var block : packet.getBlocks()) {
+          plugin.changed(c, block.getX() >> 4, block.getZ() >> 4);
+          c.terrain.block(new Vector3i(block.getX(), block.getY(), block.getZ()), block.getBlockId());
         }
-        e.setCancelled(true);
+        List<WrapperPlayServerMultiBlockChange.EncodedBlock> visible = new ArrayList<>();
+        for (var block : packet.getBlocks()) {
+          Vector3i pos = new Vector3i(block.getX(), block.getY(), block.getZ());
+          if (c.ready && c.terrain.visible(pos)) {
+            visible.add(block);
+            c.terrain.delivered(pos);
+          }
+        }
+        if (visible.isEmpty()) e.setCancelled(true);
+        else if (visible.size() != packet.getBlocks().length) {
+          packet.setBlocks(visible.toArray(WrapperPlayServerMultiBlockChange.EncodedBlock[]::new));
+          e.markForReEncode(true);
+        }
         return;
       }
       if (type == PacketType.Play.Server.BLOCK_ENTITY_DATA) {
