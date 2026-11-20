@@ -8,6 +8,40 @@ import org.junit.jupiter.api.Test;
 
 class SerialWorkTest {
   @Test
+  void busyConnectionYieldsToAnotherReadyConnectionWithoutReordering() {
+    ArrayDeque<Runnable> scheduled = new ArrayDeque<>();
+    SerialWork busy = new SerialWork(scheduled::addLast);
+    SerialWork other = new SerialWork(scheduled::addLast);
+    List<Integer> order = new ArrayList<>();
+    for (int i = 0; i < 100; i++) {
+      int value = i;
+      busy.submit(() -> order.add(value));
+    }
+    other.submit(() -> order.add(-1));
+    scheduled.removeFirst().run();
+    assertEquals(32, order.size());
+    scheduled.removeFirst().run();
+    assertEquals(-1, order.getLast());
+    while (!scheduled.isEmpty()) scheduled.removeFirst().run();
+    order.remove(Integer.valueOf(-1));
+    assertEquals(java.util.stream.IntStream.range(0, 100).boxed().toList(), order);
+  }
+
+  @Test
+  void rejectionDuringYieldStillDrainsAllOwnedTasks() {
+    List<Runnable> scheduled = new ArrayList<>();
+    SerialWork work = new SerialWork(task -> {
+      if (!scheduled.isEmpty()) throw new RejectedExecutionException();
+      scheduled.add(task);
+    });
+    int[] completed = {0};
+    for (int i = 0; i < 100; i++) work.submit(() -> completed[0]++);
+    work.close();
+    scheduled.getFirst().run();
+    assertEquals(100, completed[0]);
+  }
+
+  @Test
   void tasksRunInConnectionOrderAndCloseStillDrainsOwnedBuffers() {
     List<Runnable> scheduled = new ArrayList<>();
     SerialWork work = new SerialWork(scheduled::add);

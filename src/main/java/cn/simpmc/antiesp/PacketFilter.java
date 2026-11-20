@@ -94,13 +94,6 @@ final class PacketFilter extends PacketListenerAbstract {
         () -> {
           try {
             if (c.closed || c.overloaded) return;
-            if (c.observation == null
-                && copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA) {
-              long end = System.nanoTime() + 2_000_000_000L;
-              while (c.observation == null && !c.closed && System.nanoTime() < end)
-                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
-              if (c.observation == null) throw new IllegalStateException("No observer snapshot");
-            }
             boolean chunk = copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA;
             Observation latest = c.observation;
             // A subsequent dimension change makes queued old-world columns obsolete.
@@ -414,21 +407,10 @@ final class PacketFilter extends PacketListenerAbstract {
         return;
       }
       s.pending.removeChunk(key);
-      p.setColumn(s.terrain.mask(p.getColumn(), s.packetMinY));
-      s.terrain.light(p.getColumn().getX(), p.getColumn().getZ(), p.getLightData());
-      p.setLightData(s.terrain.filteredLight(p.getColumn().getX(), p.getColumn().getZ()));
-      e.markForReEncode(true);
+      s.terrain.accept(p.getColumn(), s.packetMinY);
+      // First loads and whole-column resends intentionally contain real terrain,
+      // NBT, heightmaps and light. Never replace hidden cells with another state.
       s.invalidateBlocks();
-    } else if (t == PacketType.Play.Server.UPDATE_LIGHT) {
-      var p = new WrapperPlayServerUpdateLight(e);
-      s.terrain.light(p.getX(), p.getZ(), p.getLightData());
-      var light = s.terrain.filteredLight(p.getX(), p.getZ());
-      if (light == null) {
-        cancel(e, s);
-        return;
-      }
-      p.setLightData(light);
-      e.markForReEncode(true);
     } else if (t == PacketType.Play.Server.BLOCK_CHANGE) {
       var p = new WrapperPlayServerBlockChange(e);
       BlockPos position = pos(p.getBlockPosition());
@@ -436,7 +418,6 @@ final class PacketFilter extends PacketListenerAbstract {
       s.terrain.block(position, p.getBlockId());
       if (immediatelyVisible(e, s, List.of(position))) {
         s.pending.remove(position);
-        s.terrain.delivered(position);
         s.invalidateBlocks();
         s.immediateBlocks++;
         return;
@@ -456,15 +437,12 @@ final class PacketFilter extends PacketListenerAbstract {
         plugin.changed(s.world, positions.get(i).chunkKey());
         s.terrain.block(positions.get(i), blocks[i].getBlockId());
       }
-      boolean allVisible =
-          !positions.isEmpty() && positions.size() <= 4 && immediatelyVisible(e, s, positions);
       List<WrapperPlayServerMultiBlockChange.EncodedBlock> immediate = new ArrayList<>();
       for (int i = 0; i < blocks.length; i++) {
         BlockPos pos = positions.get(i);
-        if (allVisible) {
+        if (immediatelyVisible(e, s, List.of(pos))) {
           immediate.add(blocks[i]);
           s.pending.remove(pos);
-          s.terrain.delivered(pos);
           continue;
         }
         // EncodedBlock accessors already return absolute world coordinates.
@@ -489,13 +467,6 @@ final class PacketFilter extends PacketListenerAbstract {
     } else if (t == PacketType.Play.Server.BLOCK_ENTITY_DATA) {
       var p = new WrapperPlayServerBlockEntityData(e);
       BlockPos position = pos(p.getPosition());
-      s.terrain.tile(
-          position,
-          new com.github.retrooper.packetevents.protocol.world.chunk.TileEntity(
-              (byte) (((position.x() & 15) << 4) | (position.z() & 15)),
-              (short) position.y(),
-              p.getType(),
-              p.getNBT()));
       if (!s.pending.contains(position) && immediatelyVisible(e, s, List.of(position))) {
         s.pending.remove(position);
         s.invalidateBlocks();

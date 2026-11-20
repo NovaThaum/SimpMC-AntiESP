@@ -86,7 +86,7 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     task = Bukkit.getScheduler().runTaskTimer(this, this::tick, 1, 1);
     getLogger()
         .info(
-            "SimpMC-AntiESP all-entity LOS and initial chunk privacy active. PacketEvents "
+            "SimpMC-AntiESP all-entity LOS and hidden update filtering active. PacketEvents "
                 + PacketEvents.getAPI().getVersion());
   }
 
@@ -133,6 +133,11 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       getConfig().set("players.check-interval-ticks", null);
       getConfig().set("players.hide-delay-ticks", null);
       getConfig().set("config-version", 7);
+      saveConfig();
+    }
+    if (getConfig().getInt("config-version", 1) < 8) {
+      getConfig().set("blocks.terrain-checks-per-tick", null);
+      getConfig().set("config-version", 8);
       saveConfig();
     }
   }
@@ -574,7 +579,6 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   private void updateBlocks(ViewerState s, Observation f) {
     User user = s.connection;
     boolean bypass = s.bypass || !settings.blocks();
-    if (bypass) s.terrain.release(user, s.terrain::contains);
     s.updateEye(f.x(), f.y(), f.z());
     long started = System.nanoTime(), budget = settings.blockBudgetMicros() * 1000L;
     int effects = Math.min(settings.checks(), s.effects.size());
@@ -592,14 +596,11 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       if (bypass || s.terrain.visible(e.getKey())) {
         if (e.getValue().block() != null) user.sendPacketSilently(e.getValue().block());
         if (e.getValue().tile() != null) user.sendPacketSilently(e.getValue().tile());
-        s.terrain.delivered(e.getKey());
         s.restoredBlocks++;
       } else s.requeue(e.getKey(), e.getValue());
     }
-    s.terrain.recover(
-        s, new Visibility(f, s.terrain), settings.terrainChecks(), started + budget, user, bypass);
     if (System.nanoTime() - started >= budget
-        && (s.pendingChecksRemaining > 0 || !s.effects.isEmpty() || s.terrain.pending()))
+        && (s.pendingChecksRemaining > 0 || !s.effects.isEmpty()))
       s.blockBudgetHits++;
   }
 

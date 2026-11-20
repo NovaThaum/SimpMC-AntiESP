@@ -40,6 +40,7 @@ final class SerialWork {
   }
 
   private void drain() {
+    int processed = 0;
     for (; ; ) {
       Runnable task;
       synchronized (this) {
@@ -53,6 +54,21 @@ final class SerialWork {
         task.run();
       } catch (Throwable error) {
         /* Each task owns failure and buffer cleanup. */
+      }
+      if (++processed >= 32) {
+        synchronized (this) {
+          if (pending.isEmpty()) {
+            running = false;
+            return;
+          }
+          try {
+            executor.execute(this::drain);
+            return;
+          } catch (RejectedExecutionException ex) {
+            // Shutdown or a full executor must not strand retained packet buffers.
+            processed = 0;
+          }
+        }
       }
     }
   }

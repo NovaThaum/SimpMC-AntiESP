@@ -3,7 +3,7 @@ version: '${project.version}'
 main: cn.simpmc.antiesp.AntiEspPlugin
 api-version: '1.21.11'
 author: SimpMC
-description: 全实体视线过滤，保护初始区块及隐藏区域的后续更新
+description: 全实体视线过滤；首次区块保留真实地形，拦截隐藏位置的后续更新
 depend: [packetevents]
 softdepend: [Citizens, DecentHolograms, ajLeaderboards, SimpMC-BedWars, SkinsRestorer]
 commands:
