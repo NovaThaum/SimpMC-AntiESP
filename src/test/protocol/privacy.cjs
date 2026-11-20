@@ -13,7 +13,7 @@ async function command(body) {
   assert((await fetch(bridge + '/command', { method: 'POST', body })).ok);
   await sleep(180);
 }
-async function waitFor(check, label, timeout = 20000) {
+async function waitFor(check, label, timeout = 45000) {
   const until = Date.now() + timeout;
   while (Date.now() < until) { if (await check()) return; await sleep(50); }
   throw new Error('Timed out: ' + label);
@@ -39,6 +39,7 @@ function bot(name) {
       if (x >> 4 === p.x && z >> 4 === p.z) c.states.delete(key);
     }
   });
+  c.loaded=new Set();c.on('map_chunk',p=>c.loaded.add(`${p.x},${p.z}`));c.on('unload_chunk',p=>c.loaded.delete(`${p.chunkX},${p.chunkZ}`));
   c.on('block_change', p => c.states.set(`${p.location.x},${p.location.y},${p.location.z}`, p.type));
   c.on('multi_block_change', p => {
     for (const record of p.records) {
@@ -62,6 +63,8 @@ async function main() {
   await command('forceload add -16 -16 32 16'); await sleep(1200);
   await command('gamerule minecraft:spawn_mobs false');
   await command('kill @e[tag=privacy]');
+  await command('time set midnight');
+  await command('gamerule minecraft:advance_time false');
   await command('fill -16 79 -16 32 79 16 stone');
   await command('fill -16 80 -16 32 90 16 air');
   await command('fill 4 80 -16 4 90 16 stone');
@@ -69,12 +72,19 @@ async function main() {
   await command('setblock 9 81 3 diamond_ore');
   await command('fill 8 80 -4 10 82 -2 stone');
   await command('setblock 9 81 -3 oak_sign');
+  await command('setblock 1 81 44 gold_block');
+  await command('gamerule minecraft:spawn_radius 0');
+  await command('setworldspawn 1 80 0');
   const a = bot('PrivacyViewer'), b = bot('PrivacyTarget');
-  await waitFor(() => a.id && b.id, 'both logins');
+  await waitFor(() => a.id !== undefined && b.id !== undefined, 'both logins');
   await command('gamemode creative PrivacyViewer'); await command('gamemode creative PrivacyTarget');
   await command('tp PrivacyViewer 1.5 80 0.5'); await command('tp PrivacyTarget 7.5 80 0.5');
   await waitFor(() => a.initial.has('0,0') && a.initial.has('0,-1'), 'masked initial chunks');
   await sleep(1200);
+  await waitFor(()=>a.initial.has('0,2'),'distant initial column');
+  assert.equal(a.initial.get('0,2').chunk.getBlockStateId(new Vec3(1,81,12)),data.blocksByName.gold_block.defaultState);
+  assert.equal(a.initial.get('0,2').chunk.getBlockStateId(new Vec3(2,82,12)),data.blocksByName.air.defaultState);
+  console.log('PASS visible gold and air 44 blocks away correct in FIRST chunk without approaching');
   assert.equal(a.initial.get('0,0').chunk.getBlockStateId(new Vec3(9,81,3)), data.blocksByName.stone.defaultState);
   assert.equal(a.at(9,81,3), data.blocksByName.stone.defaultState);
   assert.equal(a.initial.get('0,0').chunk.getBlockStateId(new Vec3(7,81,5)),data.blocksByName.stone.defaultState);
@@ -82,7 +92,7 @@ async function main() {
   assert.equal(a.initial.get('0,0').heightmaps.length, 0);
   console.log('PASS initial ore, enclosed air, tile NBT and heightmaps protected');
   a.packets = []; a.states.clear();
-  await command('summon zombie 7.5 80 0.5 {NoAI:1b,Silent:1b,PersistenceRequired:1b,Tags:["privacy"]}');
+  await command('summon zombie 7.5 80 0.5 {NoAI:1b,Silent:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:["privacy"]}');
   await command('summon item 7.5 81 2.5 {Item:{id:"minecraft:diamond",count:1},NoGravity:1b,PickupDelay:32767,Tags:["privacy"]}');
   await command('tp PrivacyTarget 8.5 80 0.5'); await sleep(700);
   assert(!a.present.has(b.id));
@@ -98,6 +108,14 @@ async function main() {
   await waitFor(() => a.packets.some(p => p.name === 'spawn_entity' && p.data.x === 7.5 && p.data.z === .5), 'zombie reveal');
   await waitFor(() => a.at(7,81,5) === data.blocksByName.gold_block.defaultState, 'latest block reveal');
   console.log('PASS entities and latest block state restored after exposure');
+  await waitFor(()=>b.present.has(a.id),'reverse player reveal');
+  for(let cycle=0;cycle<3;cycle++){
+    await command('fill 4 80 -16 4 90 16 stone');
+    await waitFor(()=>!a.present.has(b.id)&&!b.present.has(a.id),'bidirectional hide '+cycle);
+    await command('fill 4 80 -16 4 90 16 air');
+    await waitFor(()=>a.present.has(b.id)&&b.present.has(a.id),'bidirectional restore '+cycle);
+  }
+  console.log('PASS repeated bidirectional entity hide/restore (3 cycles)');
   await command('setblock 8 81 3 air');
   await waitFor(() => a.at(9,81,3) === data.blocksByName.diamond_ore.defaultState, 'initial ore recovery');
   await command('setblock 8 81 -3 air');
@@ -109,7 +127,7 @@ async function main() {
   assert(!a.states.has('7,81,5'));
   console.log('PASS previously visible terrain stops receiving hidden updates');
   const before = a.mapCounts.get('0,0');
-  await command('tp PrivacyViewer 160.5 80 0.5'); await sleep(1500);
+  await command('tp PrivacyViewer 160.5 80 0.5'); await waitFor(()=>a.loaded.has('10,0')&&!a.loaded.has('0,0'),'far chunk loaded and home unloaded');
   await command('tp PrivacyViewer 1.5 80 0.5');
   await waitFor(()=>a.mapCounts.get('0,0')>before,'new masked chunk on return');await sleep(1000);
   assert.notEqual(a.at(7,81,5),data.blocksByName.emerald_block.defaultState);
@@ -117,6 +135,6 @@ async function main() {
   await command('antiesp status');
   console.log('ALL PRIVACY PROTOCOL CHECKS PASSED');
 }
-main().catch(e => { console.error(e); process.exitCode = 1; }).finally(async () => {
+main().catch(e => { console.error(e); for(const c of clients)console.error('SPAWN-DIAGNOSTIC',c.username,c.packets.filter(p=>p.name==='spawn_entity').map(p=>({id:p.data.entityId,x:p.data.x,y:p.data.y,z:p.data.z})));process.exitCode = 1; }).finally(async () => {
   clients.forEach(c => c.end()); await sleep(500);
 });

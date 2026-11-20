@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>cn.simpmc</groupId><artifactId>SimpMC-AntiESP</artifactId><version>1.1.0-SNAPSHOT</version>
+  <groupId>cn.simpmc</groupId><artifactId>SimpMC-AntiESP</artifactId><version>1.1.1-SNAPSHOT</version>
   <name>SimpMC-AntiESP</name><description>Per-viewer player and block visibility protection for Paper 1.21.11</description>
-  <properties><maven.compiler.release>21</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><packetevents.version>2.14.0</packetevents.version></properties>
+  <properties><maven.compiler.release>25</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><packetevents.version>2.14.0</packetevents.version></properties>
   <repositories>
     <repository><id>papermc</id><url>https://repo.papermc.io/repository/maven-public/</url></repository>
     <repository><id>codemc</id><url>https://repo.codemc.io/repository/maven-releases/</url></repository>
   </repositories>
+  <dependencyManagement><dependencies>
+    <!-- Mockito instrumentation must support the Java 25 build/test runtime. -->
+    <dependency><groupId>net.bytebuddy</groupId><artifactId>byte-buddy</artifactId><version>1.17.8</version></dependency>
+    <dependency><groupId>net.bytebuddy</groupId><artifactId>byte-buddy-agent</artifactId><version>1.17.8</version></dependency>
+  </dependencies></dependencyManagement>
   <dependencies>
     <dependency><groupId>io.papermc.paper</groupId><artifactId>paper-api</artifactId><version>1.21.11-R0.1-SNAPSHOT</version><scope>provided</scope></dependency>
     <dependency><groupId>com.github.retrooper</groupId><artifactId>packetevents-spigot</artifactId><version>${packetevents.version}</version><scope>provided</scope></dependency>

@@ -94,7 +94,8 @@ final class CitizensSupport implements Listener {
   void restore(Player viewer, Entity target, ViewerState state) {
     Object npc = npcs.get(target.getUniqueId());
     if (npc == null
-        || !state.knownEntities.containsKey(target.getEntityId())
+        || state.observation == null
+        || !state.observation.targets().containsKey(target.getEntityId())
         || !viewer.canSee(target)
         || viewer.getWorld() != target.getWorld()
         || !viewer.isChunkSent(

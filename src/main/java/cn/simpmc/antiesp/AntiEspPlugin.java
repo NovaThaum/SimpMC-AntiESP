@@ -8,7 +8,7 @@ import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import io.papermc.paper.event.player.PlayerTrackEntityEvent;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.*;
 import net.kyori.adventure.text.Component;
 import org.bukkit.*;
 import org.bukkit.command.*;
@@ -32,6 +32,15 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   volatile Settings settings;
   private PacketFilter filter;
   private BukkitTask task;
+  private ExecutorService workers;
+  private final Map<UUID, Map<Long, CapturedChunk>> snapshotCache = new HashMap<>();
+  private final Map<UUID, Set<Long>> dirty = new ConcurrentHashMap<>();
+
+  private record CapturedChunk(ChunkSnapshot snapshot, int ceiling) {}
+
+  private final Set<Integer> hologramRequests = ConcurrentHashMap.newKeySet();
+  private final Map<Integer, Boolean> hologramIds = new ConcurrentHashMap<>();
+
   volatile long tick;
   long lastTickMicros;
   private final DurationSamples tickTimes = new DurationSamples(200);
@@ -50,6 +59,19 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     migrateConfig();
     settings = Settings.read(getConfig());
     ChunkPrivacy.initializeOpacity();
+    int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+    workers =
+        new ThreadPoolExecutor(
+            threads,
+            threads,
+            0,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(1024),
+            r -> {
+              Thread t = new Thread(r, "AntiESP-visibility");
+              t.setDaemon(true);
+              return t;
+            });
     skins = new SkinProtection(this);
     entities.initialize();
     citizens = CitizensSupport.load(this);
@@ -123,7 +145,12 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
             old.connection = user;
             return old;
           }
+          if (old != null) {
+            old.closed = true;
+            if (old.work != null) old.work.close();
+          }
           ViewerState fresh = new ViewerState(null, settings.pendingLimit());
+          fresh.work = new SerialWork(workers);
           fresh.connection = user;
           return fresh;
         });
@@ -131,26 +158,145 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
 
   private ViewerState add(Player p) {
     User user = PacketEvents.getAPI().getPlayerManager().getUser(p);
-    ViewerState s =
+    ViewerState state =
         user != null
             ? connection(user)
             : viewers.computeIfAbsent(
-                p.getUniqueId(), id -> new ViewerState(null, settings.pendingLimit()));
-    synchronized (s) {
-      s.world = p.getWorld().getUID();
-      s.ready = true;
-      s.bypass = bypass(p);
-      Location eye = p.getEyeLocation();
-      s.terrain.camera(
-          eye.getX(),
-          eye.getY(),
-          eye.getZ(),
-          ViewRange.effective(
-                  p.getViewDistance(), p.getSendViewDistance(), p.getClientViewDistance())
-              .chunks());
-    }
+                p.getUniqueId(),
+                id -> {
+                  ViewerState fresh = new ViewerState(null, settings.pendingLimit());
+                  fresh.work = new SerialWork(workers);
+                  return fresh;
+                });
     entities.update(p);
-    return s;
+    publish(p, p.getEyeLocation());
+    return state;
+  }
+
+  private void submit(ViewerState s, Runnable task) {
+    if (s.closed) return;
+    if (!s.work.submit(
+        () -> {
+          if (!s.closed && !s.overloaded)
+            try {
+              task.run();
+            } catch (Throwable error) {
+              s.overloaded = true;
+              getLogger().log(java.util.logging.Level.SEVERE, "Async visibility failure", error);
+            }
+        })) s.overloaded = true;
+  }
+
+  void changed(UUID world, long chunk) {
+    if (world != null) dirty.computeIfAbsent(world, k -> ConcurrentHashMap.newKeySet()).add(chunk);
+  }
+
+  private void invalidateSnapshots() {
+    for (var entry : dirty.entrySet())
+      for (long key : entry.getValue().toArray(Long[]::new))
+        if (entry.getValue().remove(key)) {
+          var cached = snapshotCache.get(entry.getKey());
+          if (cached != null) cached.remove(key);
+        }
+  }
+
+  private void publish(Player player, Location eye) {
+    ViewerState s = viewers.get(player.getUniqueId());
+    if (s == null) return;
+    World world = eye.getWorld();
+    s.claimed = Set.copyOf(s.paperHidden);
+    int range =
+        ViewRange.effective(
+                player.getViewDistance(),
+                player.getSendViewDistance(),
+                player.getClientViewDistance())
+            .chunks();
+    Map<Long, ChunkSnapshot> chunks = new HashMap<>();
+    Map<Long, CapturedChunk> saved =
+        snapshotCache.computeIfAbsent(world.getUID(), k -> new HashMap<>());
+    int cx = eye.getBlockX() >> 4, cz = eye.getBlockZ() >> 4, ceiling = world.getMinHeight();
+    for (int dx = -range - 1; dx <= range + 1; dx++)
+      for (int dz = -range - 1; dz <= range + 1; dz++) {
+        int x = cx + dx, z = cz + dz;
+        if (!world.isChunkLoaded(x, z)) continue;
+        long key = BlockPos.chunkKey(x, z);
+        CapturedChunk capture =
+            saved.computeIfAbsent(
+                key,
+                k -> {
+                  ChunkSnapshot snapshot =
+                      world.getChunkAt(x, z).getChunkSnapshot(true, false, false);
+                  int highest = world.getMinHeight();
+                  for (int xx = 0; xx < 16; xx++)
+                    for (int zz = 0; zz < 16; zz++)
+                      highest = Math.max(highest, snapshot.getHighestBlockYAt(xx, zz) + 1);
+                  return new CapturedChunk(snapshot, highest);
+                });
+        chunks.put(key, capture.snapshot());
+        ceiling = Math.max(ceiling, capture.ceiling());
+      }
+    Map<Integer, Observation.Target> targets = new HashMap<>();
+    for (EntityIndex.Info info : entities.byId.values()) {
+      if (!info.world().equals(world.getUID()) || info.uuid().equals(player.getUniqueId()))
+        continue;
+      Entity target = entities.entity(info.uuid());
+      if (target == null) continue;
+      var box = target.getBoundingBox();
+      targets.put(
+          info.id(),
+          new Observation.Target(
+              info.id(),
+              info.uuid(),
+              box.getMinX(),
+              box.getMinY(),
+              box.getMinZ(),
+              box.getMaxX(),
+              box.getMaxY(),
+              box.getMaxZ(),
+              info.forcedHidden()));
+    }
+    s.observation =
+        new Observation(
+            world.getUID(),
+            player.getUniqueId(),
+            eye.getX(),
+            eye.getY(),
+            eye.getZ(),
+            range,
+            world.getMinHeight(),
+            world.getMaxHeight(),
+            ceiling,
+            bypass(player),
+            tick,
+            Map.copyOf(chunks),
+            Map.copyOf(targets));
+  }
+
+  void prepare(ViewerState s, Observation f) {
+    if (f == null) return;
+    if (s.world != null && !s.world.equals(f.world())) {
+      s.resetDimension();
+      s.hidden.clear();
+      s.suppressedSpawns.clear();
+    }
+    s.world = f.world();
+    s.ready = true;
+    s.awaitingWorld = false;
+    s.bypass = f.bypass();
+    s.viewChunks = f.range();
+    s.terrain.source = f;
+    s.terrain.camera(f.x(), f.y(), f.z(), f.range());
+  }
+
+  boolean visible(ViewerState s, int id) {
+    Observation f = s.observation;
+    if (f == null || s.world != null && !s.world.equals(f.world())) return false;
+    if (id == s.connection.getEntityId()) return true;
+    Observation.Target target = f.targets().get(id);
+    if (target == null || target.forcedHidden() || s.packetInvisible.contains(id)) return false;
+    if (f.bypass() || !settings.entities()) return true;
+    prepare(s, f);
+    return new Visibility(f, s.terrain).entity(target);
   }
 
   private boolean bypass(Player p) {
@@ -159,7 +305,10 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   }
 
   boolean decentHologram(int entityId) {
-    return decentHolograms != null && decentHolograms.contains(entityId);
+    if (decentHolograms == null) return false;
+    Boolean known = hologramIds.get(entityId);
+    if (known == null && hologramRequests.size() < 4096) hologramRequests.add(entityId);
+    return Boolean.TRUE.equals(known);
   }
 
   SkinProtection skins() {
@@ -174,14 +323,20 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   @EventHandler
   public void quit(PlayerQuitEvent e) {
     UUID id = e.getPlayer().getUniqueId();
-    viewers.remove(id);
+    ViewerState s = viewers.remove(id);
+    if (s != null) {
+      s.closed = true;
+      s.work.close();
+    }
     entities.remove(e.getPlayer());
-    for (ViewerState s : viewers.values())
-      synchronized (s) {
-        s.hidden.remove(id);
-        s.lastSeen.remove(id);
-        s.suppressedSpawns.remove(id);
-      }
+    for (ViewerState other : viewers.values())
+      submit(
+          other,
+          () -> {
+            other.hidden.remove(id);
+            other.lastSeen.remove(id);
+            other.suppressedSpawns.remove(id);
+          });
   }
 
   @EventHandler
@@ -193,44 +348,31 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
   public void entityRemove(EntityRemoveFromWorldEvent e) {
     Entity entity = e.getEntity();
     entities.remove(entity);
+    int id = entity.getEntityId();
+    UUID uuid = entity.getUniqueId();
     for (ViewerState s : viewers.values())
-      synchronized (s) {
-        s.knownEntities.remove(entity.getEntityId());
-        s.packetInvisible.remove(entity.getEntityId());
-        s.presentationEntities.remove(entity.getEntityId());
-        s.suppressedSpawns.remove(entity.getUniqueId());
-        s.lastSeen.remove(entity.getUniqueId());
-      }
+      submit(
+          s,
+          () -> {
+            s.knownEntities.remove(id);
+            s.packetInvisible.remove(id);
+            s.presentationEntities.remove(id);
+            s.suppressedSpawns.remove(uuid);
+            s.lastSeen.remove(uuid);
+          });
   }
 
   @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
   public void track(PlayerTrackEntityEvent e) {
-    Entity target = e.getEntity();
-    Player viewer = e.getPlayer();
-    if (target == viewer) return;
-    entities.update(target);
-    ViewerState s = viewers.get(viewer.getUniqueId());
-    if (s == null) s = add(viewer);
-    synchronized (s) {
-      s.knownEntities.put(target.getEntityId(), target.getUniqueId());
-      EntityIndex.Info info = entities.byUuid.get(target.getUniqueId());
-      // First tracking may occur after this tick's scan. Check current geometry here instead
-      // of denying a visible new target only because its UUID has no prior allow entry.
-      if (!info.forcedHidden()
-          && settings.entities()
-          && !s.bypass
-          && !s.allowed.contains(target.getUniqueId())
-          && new Visibility(viewer).entity(target)) {
-        Set<UUID> allowed = new HashSet<>(s.allowed);
-        allowed.add(target.getUniqueId());
-        s.allowed = Set.copyOf(allowed);
-      }
-      if (info.forcedHidden()
-          || settings.entities() && !s.bypass && !s.allowed.contains(target.getUniqueId())) {
-        e.setCancelled(true);
-        s.suppressedSpawns.add(target.getUniqueId());
-      }
-    }
+    if (e.getEntity() == e.getPlayer()) return;
+    entities.update(e.getEntity());
+    if (!viewers.containsKey(e.getPlayer().getUniqueId())) add(e.getPlayer());
+    // Tracking establishes lifecycle only. The worker decides whether each encoded
+    // spawn/update may reach the client; no ray tracing runs in this callback.
+    ViewerState state = viewers.get(e.getPlayer().getUniqueId());
+    if (state.observation == null
+        || !state.observation.targets().containsKey(e.getEntity().getEntityId()))
+      publish(e.getPlayer(), e.getPlayer().getEyeLocation());
   }
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -253,63 +395,40 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
 
   private void forceHidden(Entity target, boolean invisible, boolean spectator) {
     entities.publish(target, invisible, spectator);
-    if (!entities.byUuid.get(target.getUniqueId()).forcedHidden()) return;
+    EntityIndex.Info info = entities.byUuid.get(target.getUniqueId());
+    if (info == null || !info.forcedHidden()) return;
     for (Player viewer : Bukkit.getOnlinePlayers()) {
-      if (viewer == target) continue;
       ViewerState s = viewers.get(viewer.getUniqueId());
-      if (s == null) continue;
-      synchronized (s) {
-        if (s.hidden.add(target.getUniqueId())) hide(viewer, target, s);
-      }
+      if (s == null || viewer == target) continue;
+      publish(viewer, viewer.getEyeLocation());
+      submit(
+          s,
+          () -> {
+            s.packetInvisible.add(info.id());
+            if (s.hidden.add(info.uuid())) {
+              s.connection.sendPacketSilently(new WrapperPlayServerDestroyEntities(info.id()));
+              s.claims.add(new ViewerState.Claim(info.world(), info.uuid(), true));
+            }
+          });
     }
-  }
-
-  private void hide(Player viewer, Entity target, ViewerState state) {
-    // Citizens packet NPCs are not in Paper's tracker. Explicitly remove a previously sent
-    // entity as well as registering our Paper visibility claim.
-    if (state.knownEntities.containsKey(target.getEntityId()) && state.connection != null)
-      state.connection.sendPacketSilently(
-          new WrapperPlayServerDestroyEntities(target.getEntityId()));
-    viewer.hideEntity(this, target);
   }
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
   public void teleport(PlayerTeleportEvent e) {
-    ViewerState s = viewers.get(e.getPlayer().getUniqueId());
-    if (s == null) return;
-    synchronized (s) {
-      s.allowed = Set.of();
-      if (e.getTo() != null)
-        s.terrain.camera(
-            e.getTo().getX(),
-            e.getTo().getY() + e.getPlayer().getEyeHeight(),
-            e.getTo().getZ(),
-            s.viewChunks);
-      if (e.getTo() != null && e.getFrom().getWorld() != e.getTo().getWorld()) {
-        s.resetDimension();
-        s.world = e.getTo().getWorld().getUID();
-      }
-    }
+    if (e.getTo() != null && viewers.containsKey(e.getPlayer().getUniqueId()))
+      publish(e.getPlayer(), e.getTo().clone().add(0, e.getPlayer().getEyeHeight(), 0));
   }
 
   @EventHandler(priority = EventPriority.MONITOR)
   public void respawn(PlayerRespawnEvent e) {
-    ViewerState s = viewers.get(e.getPlayer().getUniqueId());
-    if (s != null)
-      synchronized (s) {
-        s.resetDimension();
-        s.world = e.getRespawnLocation().getWorld().getUID();
-      }
+    if (viewers.containsKey(e.getPlayer().getUniqueId()))
+      publish(
+          e.getPlayer(), e.getRespawnLocation().clone().add(0, e.getPlayer().getEyeHeight(), 0));
   }
 
   @EventHandler
   public void world(PlayerChangedWorldEvent e) {
-    ViewerState s = viewers.get(e.getPlayer().getUniqueId());
-    if (s != null)
-      synchronized (s) {
-        s.world = e.getPlayer().getWorld().getUID();
-        s.awaitingWorld = false;
-      }
+    publish(e.getPlayer(), e.getPlayer().getEyeLocation());
   }
 
   @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -328,175 +447,157 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     markKnownChange(e.getPlayer(), e.getBlock().getLocation());
   }
 
-  private void markKnownChange(Player player, Location location) {
-    ViewerState s = viewers.get(player.getUniqueId());
-    if (s == null) return;
-    synchronized (s) {
-      if (location.getWorld().getUID().equals(s.world))
-        s.markKnownChange(
-            new BlockPos(location.getBlockX(), location.getBlockY(), location.getBlockZ()),
-            System.nanoTime());
-    }
+  private void markKnownChange(Player p, Location location) {
+    changed(
+        location.getWorld().getUID(),
+        BlockPos.chunkKey(location.getBlockX() >> 4, location.getBlockZ() >> 4));
   }
 
   private void tick() {
     long start = System.nanoTime();
     tick++;
+    invalidateSnapshots();
     entities.refresh();
     if (citizens != null) citizens.refresh();
+    if (decentHolograms != null)
+      for (int id : hologramRequests.toArray(Integer[]::new)) {
+        if (hologramRequests.remove(id)) {
+          if (hologramIds.size() >= 4096) hologramIds.clear();
+          hologramIds.put(id, decentHolograms.contains(id));
+        }
+      }
     List<Player> online = List.copyOf(Bukkit.getOnlinePlayers());
     if (skins != null && tick % 20 == 0) skins.pulse(online);
-    List<Entity> forced = entities.forcedHidden();
-    List<ViewerFrame> frames = new ArrayList<>(online.size());
     for (Player p : online) {
       ViewerState s = viewers.get(p.getUniqueId());
       if (s == null) s = add(p);
-      synchronized (s) {
-        s.expireKnownChanges(System.nanoTime());
-        if (s.overloaded) {
-          p.kick(Component.text(settings.overloadMessage()));
-          continue;
+      if (s.overloaded) {
+        getLogger()
+            .warning("Closing protected connection " + p.getUniqueId() + ": " + s.overloadReason);
+        p.kick(Component.text(settings.overloadMessage()));
+        continue;
+      }
+      publish(p, p.getEyeLocation());
+      ViewerState.Claim claim;
+      while ((claim = s.claims.poll()) != null) {
+        if (!p.getWorld().getUID().equals(claim.world())) continue;
+        Entity target = entities.entity(claim.target());
+        if (target == null) continue;
+        if (claim.hide()) {
+          if (s.paperHidden.add(claim.target())) p.hideEntity(this, target);
+        } else if (s.paperHidden.remove(claim.target())) {
+          long recoveryStart = System.nanoTime();
+          p.showEntity(this, target);
+          if (citizens != null) citizens.restore(p, target, s);
+          recoveryTimes.add(System.nanoTime() - recoveryStart);
         }
-        if (s.awaitingWorld && s.world != null && !s.world.equals(p.getWorld().getUID())) continue;
-        if (!p.getWorld().getUID().equals(s.world)) {
-          s.resetBlocks();
-          s.world = p.getWorld().getUID();
-          s.allowed = Set.of();
+      }
+      ViewerState state = s;
+      if (s.connection != null && s.scheduled.compareAndSet(false, true)) {
+        if (!s.work.submitMaintenance(
+            () -> {
+              try {
+                if (!state.closed && !state.overloaded) {
+                  Observation f = state.observation;
+                  // Network respawn/chunk jobs own world transitions. Maintenance must
+                  // not replace old-world terrain while those ordered jobs are pending.
+                  if (f == null || state.world != null && !state.world.equals(f.world())) return;
+                  prepare(state, f);
+                  long entityStart = System.nanoTime();
+                  updateEntities(state, f);
+                  entityTimes.add(System.nanoTime() - entityStart);
+                  long blockStart = System.nanoTime();
+                  updateBlocks(state, f);
+                  blockTimes.add(System.nanoTime() - blockStart);
+                  state.publishReport();
+                }
+              } catch (Throwable error) {
+                state.overloaded = true;
+                getLogger().log(java.util.logging.Level.SEVERE, "Async visibility failure", error);
+              } finally {
+                state.scheduled.set(false);
+              }
+            })) {
+          s.scheduled.set(false);
+          s.overloaded = true;
         }
-        s.awaitingWorld = false;
-        s.bypass = bypass(p);
-        Visibility visibility = new Visibility(p);
-        s.viewChunks = visibility.viewChunks();
-        s.terrain.camera(visibility.eyeX(), visibility.eyeY(), visibility.eyeZ(), s.viewChunks);
-        updateEntities(p, s, forced, visibility);
-        frames.add(new ViewerFrame(p, s, visibility));
       }
     }
-    long entitiesDone = System.nanoTime();
-    // Every observer's entity recovery runs before anyone's block/effect backlog.
-    for (ViewerFrame frame : frames) {
-      Player p = frame.player();
-      ViewerState s = frame.state();
-      synchronized (s) {
-        if (!p.isOnline()
-            || viewers.get(p.getUniqueId()) != s
-            || s.overloaded
-            || s.awaitingWorld
-            || !p.getWorld().getUID().equals(s.world)) continue;
-        // A tracking callback may have changed the world since the entity phase.
-        frame.visibility().refresh(p);
-        updateBlocks(p, s, frame.visibility());
-      }
+    Map<UUID, Set<Long>> keep = new HashMap<>();
+    for (ViewerState s : viewers.values()) {
+      Observation f = s.observation;
+      if (f != null)
+        keep.computeIfAbsent(f.world(), k -> new HashSet<>()).addAll(f.chunks().keySet());
     }
-    long end = System.nanoTime();
-    entityTimes.add(entitiesDone - start);
-    blockTimes.add(end - entitiesDone);
-    tickTimes.add(end - start);
-    lastTickMicros = (end - start) / 1000;
+    snapshotCache.keySet().retainAll(keep.keySet());
+    dirty.keySet().retainAll(keep.keySet());
+    snapshotCache.forEach((world, map) -> map.keySet().retainAll(keep.get(world)));
+    lastTickMicros = (System.nanoTime() - start) / 1000;
+    tickTimes.add(System.nanoTime() - start);
   }
 
-  private record ViewerFrame(Player player, ViewerState state, Visibility visibility) {}
-
-  private void updateEntities(
-      Player viewer, ViewerState s, List<Entity> forced, Visibility visibility) {
-    Map<UUID, Entity> targets = new LinkedHashMap<>();
-    for (UUID id : s.knownEntities.values()) {
-      Entity target = entities.entity(id);
-      if (target != null) targets.put(id, target);
-    }
-    for (Entity target : forced)
-      if (target.getWorld() == viewer.getWorld()) targets.put(target.getUniqueId(), target);
-    for (UUID id : s.hidden) {
-      Entity target = entities.entity(id);
-      if (target != null) targets.put(id, target);
-    }
-    for (UUID id : s.suppressedSpawns) {
-      Entity target = entities.entity(id);
-      if (target != null) targets.put(id, target);
-    }
+  private void updateEntities(ViewerState s, Observation f) {
     Set<UUID> allowed = new HashSet<>();
-    Map<UUID, Long> recoveryReady = null;
-    for (Entity target : targets.values()) {
-      UUID id = target.getUniqueId();
-      if (target == viewer) continue;
-      EntityIndex.Info info = entities.byUuid.get(id);
-      if (info == null) continue;
-      if (!info.privacyInvisible()) s.packetInvisible.remove(info.id());
-      boolean occlusion = settings.entities();
-      boolean los = true;
-      if (EntityPolicy.needsLineOfSight(
-          info.privacyInvisible(), info.spectator(), s.bypass, occlusion)) {
-        los = visibility.entity(target);
-      }
-      boolean visible =
-          EntityPolicy.visible(
-              false, info.privacyInvisible(), info.spectator(), s.bypass, occlusion, los);
-      if (visible) s.lastSeen.put(id, tick);
-      if (visible) {
-        allowed.add(id);
-        if (s.hidden.contains(id) || s.suppressedSpawns.contains(id)) {
-          if (recoveryReady == null) recoveryReady = new HashMap<>();
-          recoveryReady.put(id, System.nanoTime());
+    for (var target : f.targets().values()) {
+      // Classify real snapshot targets before their first native tracking packets.
+      // This also lets Paper stop hidden-entity updates while initial chunks queue.
+      EntityIndex.Info info = entities.byId.get(target.id());
+      if (info != null && !info.privacyInvisible()) s.packetInvisible.remove(target.id());
+      boolean visible = visible(s, target.id());
+      if (visible) allowed.add(target.uuid());
+      if (!visible) {
+        if (s.hidden.add(target.uuid())) {
+          s.connection.sendPacketSilently(new WrapperPlayServerDestroyEntities(target.id()));
+          s.claims.add(new ViewerState.Claim(f.world(), target.uuid(), true));
         }
+      } else if (s.hidden.remove(target.uuid())
+          || s.suppressedSpawns.contains(target.uuid())
+          || s.claimed.contains(target.uuid())) {
+        // Paper must own a hide claim before showEntity can trigger pairing again.
+        if (s.suppressedSpawns.remove(target.uuid()))
+          s.claims.add(new ViewerState.Claim(f.world(), target.uuid(), true));
+        s.claims.add(new ViewerState.Claim(f.world(), target.uuid(), false));
       }
     }
     s.allowed = Set.copyOf(allowed);
-    for (VirtualPresentation virtual : s.virtual.values()) {
-      boolean visible = s.bypass || !settings.entities() || visibility.block(virtual.position());
+    for (var entry : s.virtual.entrySet()) {
+      VirtualPresentation virtual = entry.getValue();
+      if (!virtual.approved) virtual.approved = decentHologram(entry.getKey());
+      boolean visible =
+          virtual.approved
+              && (s.bypass || !settings.entities() || s.terrain.visible(virtual.position()));
       if (visible && !virtual.sent) virtual.show(s.connection);
       else if (!visible && virtual.sent) virtual.hide(s.connection);
     }
-    for (Entity target : targets.values()) {
-      UUID id = target.getUniqueId();
-      if (target == viewer) continue;
-      if (s.suppressedSpawns.remove(id) && !s.hidden.contains(id)) {
-        s.hidden.add(id);
-        hide(viewer, target, s);
-      }
-      if (!allowed.contains(id) && s.hidden.add(id)) hide(viewer, target, s);
-      else if (allowed.contains(id) && s.hidden.remove(id)) {
-        viewer.showEntity(this, target);
-        if (citizens != null) citizens.restore(viewer, target, s);
-        if (recoveryReady != null && recoveryReady.containsKey(id))
-          recoveryTimes.add(System.nanoTime() - recoveryReady.get(id));
-      }
-    }
-    s.hidden.removeIf(id -> entities.entity(id) == null);
-    s.lastSeen.keySet().retainAll(targets.keySet());
   }
 
-  private void updateBlocks(Player p, ViewerState s, Visibility visibility) {
+  private void updateBlocks(ViewerState s, Observation f) {
+    User user = s.connection;
     boolean bypass = s.bypass || !settings.blocks();
-    User user = PacketEvents.getAPI().getPlayerManager().getUser(p);
-    if (user == null) return;
-    if (bypass) s.terrain.release(user, p::isChunkSent);
-    s.updateEye(visibility.eyeX(), visibility.eyeY(), visibility.eyeZ());
-    long started = System.nanoTime();
-    long budget = settings.blockBudgetMicros() * 1000L;
-    long effectBudget = s.pendingChecksRemaining == 0 ? budget : budget / 3;
+    if (bypass) s.terrain.release(user, s.terrain::contains);
+    s.updateEye(f.x(), f.y(), f.z());
+    long started = System.nanoTime(), budget = settings.blockBudgetMicros() * 1000L;
     int effects = Math.min(settings.checks(), s.effects.size());
-    while (effects-- > 0 && System.nanoTime() - started < effectBudget) {
+    while (effects-- > 0 && System.nanoTime() - started < budget / 3) {
       var effect = s.effects.removeFirst();
-      BlockPos pos = effect.pos();
       if (System.nanoTime() - effect.created() > 250_000_000L) continue;
-      if (bypass || visibility.block(pos)) user.sendPacketSilently(effect.packet());
+      if (bypass || s.terrain.visible(effect.pos())) user.sendPacketSilently(effect.packet());
     }
     int count = Math.min(settings.checks(), s.pendingChecksRemaining);
     while (count-- > 0 && System.nanoTime() - started < budget) {
       var e = s.pending.poll();
       if (e == null) break;
       s.pendingChecksRemaining--;
-      BlockPos pos = e.getKey();
-      if (!p.isChunkSent(pos.chunkKey()) || !p.getWorld().isChunkLoaded(pos.x() >> 4, pos.z() >> 4))
-        continue;
-      if (bypass || visibility.block(pos)) {
+      if (!s.terrain.contains(e.getKey().chunkKey())) continue;
+      if (bypass || s.terrain.visible(e.getKey())) {
         if (e.getValue().block() != null) user.sendPacketSilently(e.getValue().block());
         if (e.getValue().tile() != null) user.sendPacketSilently(e.getValue().tile());
-        s.terrain.delivered(pos);
+        s.terrain.delivered(e.getKey());
         s.restoredBlocks++;
-      } else s.requeue(pos, e.getValue());
+      } else s.requeue(e.getKey(), e.getValue());
     }
-    s.terrain.recover(s, visibility, settings.terrainChecks(), started + budget, user, bypass);
+    s.terrain.recover(
+        s, new Visibility(f, s.terrain), settings.terrainChecks(), started + budget, user, bypass);
     if (System.nanoTime() - started >= budget
         && (s.pendingChecksRemaining > 0 || !s.effects.isEmpty() || s.terrain.pending()))
       s.blockBudgetHits++;
@@ -507,34 +608,15 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     if (task != null) task.cancel();
     if (skins != null) skins.close();
     if (filter != null) PacketEvents.getAPI().getEventManager().unregisterListener(filter);
-    for (Player p : Bukkit.getOnlinePlayers()) {
-      ViewerState s = viewers.get(p.getUniqueId());
-      if (s == null) continue;
-      synchronized (s) {
-        for (UUID id : s.hidden) {
-          Entity target = entities.entity(id);
-          if (target != null) {
-            p.showEntity(this, target);
-            if (citizens != null) citizens.restore(p, target, s);
-          }
-        }
-        User user = PacketEvents.getAPI().getPlayerManager().getUser(p);
-        if (user != null && p.getWorld().getUID().equals(s.world)) {
-          s.terrain.release(user, p::isChunkSent);
-          for (VirtualPresentation virtual : s.virtual.values())
-            if (!virtual.sent) virtual.show(user);
-          var e = s.pending.poll();
-          while (e != null) {
-            if (p.isChunkSent(e.getKey().chunkKey())) {
-              if (e.getValue().block() != null) user.sendPacketSilently(e.getValue().block());
-              if (e.getValue().tile() != null) user.sendPacketSilently(e.getValue().tile());
-            }
-            e = s.pending.poll();
-          }
-        }
-      }
+    for (ViewerState s : viewers.values()) {
+      s.closed = true;
+      if (s.work != null) s.work.close();
     }
+    if (workers != null) workers.shutdown();
+    if (filter != null)
+      for (Player p : Bukkit.getOnlinePlayers()) p.kick(Component.text("AntiESP 已停止，请重新连接以同步世界。"));
     viewers.clear();
+    snapshotCache.clear();
   }
 
   @Override
@@ -550,6 +632,9 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
       sender.sendMessage("配置已重载。全实体视线和区块保护已更新；首次区块保护请重新连接验证。");
       return true;
     }
+    long queuedBytes = 0;
+    for (ViewerState s : viewers.values()) queuedBytes += s.pendingBytes.get();
+    sender.sendMessage("异步可见性工作线程已启用 | 排队原始包: " + queuedBytes + " bytes");
     long terrain = 0,
         hidden = 0,
         pending = 0,
@@ -558,17 +643,17 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
         immediate = 0,
         effects = 0,
         budgetHits = 0;
-    for (ViewerState s : viewers.values())
-      synchronized (s) {
-        hidden += s.hidden.size();
-        terrain += s.terrain.size();
-        pending += s.pending.size();
-        blocked += s.blockedBlocks + s.blockedEntities;
-        restored += s.restoredBlocks;
-        immediate += s.immediateBlocks;
-        effects += s.immediateEffects;
-        budgetHits += s.blockBudgetHits;
-      }
+    for (ViewerState s : viewers.values()) {
+      var report = s.report;
+      hidden += report.hidden();
+      terrain += report.terrain();
+      pending += report.pending();
+      blocked += report.blocked();
+      restored += report.restored();
+      immediate += report.immediate();
+      effects += report.effects();
+      budgetHits += report.budgetHits();
+    }
     sender.sendMessage(
         "SimpMC-AntiESP " + getPluginMeta().getVersion() + " | Paper 1.21.11 | 全实体视线 + 初始区块保护");
     if (sender instanceof Player p) {
@@ -611,9 +696,9 @@ public final class AntiEspPlugin extends JavaPlugin implements Listener, TabComp
     sender.sendMessage(
         "最近最多 200 tick 耗时（平均 / P95 / 最大，μs）：总计 "
             + timing(tickTimes)
-            + " | 实体阶段（含状态刷新） "
+            + " | 异步实体计算 "
             + timing(entityTimes)
-            + " | 方块/效果阶段 "
+            + " | 异步方块/效果计算 "
             + timing(blockTimes));
     sender.sendMessage(
         "恢复调用耗时（确认允许至 showEntity/适配调用结束，μs）："

@@ -35,6 +35,28 @@ final class Visibility {
     range = new ViewRange(32);
   }
 
+  /** Worker-only visibility; all geometry comes from the connection terrain and observation. */
+  Visibility(Observation frame, ChunkPrivacy terrain) {
+    world = null;
+    eye = new Location(null, frame.x(), frame.y(), frame.z());
+    grid = terrain::opaque;
+    range = new ViewRange(frame.range());
+  }
+
+  boolean entity(Observation.Target b) {
+    if (!range.contains(eyeX(), eyeZ(), (b.minX() + b.maxX()) / 2, (b.minZ() + b.maxZ()) / 2))
+      return false;
+    for (int xi = 0; xi < 3; xi++)
+      for (int yi = 0; yi < 5; yi++)
+        for (int zi = 0; zi < 3; zi++) {
+          double x = b.minX() + .001 + Math.max(0, b.maxX() - b.minX() - .002) * xi / 2;
+          double y = b.minY() + .001 + Math.max(0, b.maxY() - b.minY() - .002) * yi / 4;
+          double z = b.minZ() + .001 + Math.max(0, b.maxZ() - b.minZ() - .002) * zi / 2;
+          if (ray(x, y, z, false)) return true;
+        }
+    return false;
+  }
+
   /** Refreshes camera-dependent state before the block phase sees current world changes. */
   void refresh(Player player) {
     opaque.clear();

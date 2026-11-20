@@ -118,14 +118,9 @@ final class EntityIndex {
         if (!npcs.contains(entity.getUniqueId()) && !(entity instanceof Player)) remove(entity);
         continue;
       }
-      Info old = byUuid.get(entity.getUniqueId());
+      // Capture every entity's world and privacy state, including ordinary mobs
+      // moved between worlds by another plugin. Geometry is captured in Observation.
       boolean invisible = entity.isInvisible();
-      // Ordinary visible mobs are never subject to player LOS filtering. Keep their UUID/ID
-      // entry stable, but still inspect invisibility so a plugin-side toggle is caught next tick.
-      if (!(entity instanceof Player)
-          && !npcs.contains(entity.getUniqueId())
-          && !invisible
-          && (old == null || !old.forcedHidden())) continue;
       publish(
           entity, invisible, entity instanceof Player p && p.getGameMode() == GameMode.SPECTATOR);
     }

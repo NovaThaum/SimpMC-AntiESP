@@ -16,14 +16,24 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntPredicate;
 import org.bukkit.Material;
 
-/** Per-connection terrain. Access only under the ViewerState monitor; no live world API here. */
+/** Per-connection terrain owned by the serial worker; no live world API here. */
 final class ChunkPrivacy {
   private static final ClientVersion VERSION = ClientVersion.V_1_21_11;
   private static final Map<Integer, Boolean> OPAQUE = new ConcurrentHashMap<>();
   private static Map<String, Boolean> materials = Map.of();
+  private static Map<Material, Boolean> snapshotOpacity = Map.of();
+
+  static boolean snapshotOccluding(Material material) {
+    return snapshotOpacity.getOrDefault(material, true);
+  }
+
   private final IntPredicate occlusion;
   private final LinkedHashMap<Long, Terrain> chunks = new LinkedHashMap<>();
   private final LinkedHashSet<BlockPos> priority = new LinkedHashSet<>();
+  Observation source;
+  private Observation lineSource;
+  private final Map<Long, Boolean> knownColumns = new HashMap<>();
+  private int ceiling = Integer.MIN_VALUE;
   private int chunkCursor;
   private int lightCursor;
   private double eyeX = Double.NaN, eyeY, eyeZ;
@@ -44,9 +54,15 @@ final class ChunkPrivacy {
   /** Resolve Paper registries on the main thread before any packet callbacks. */
   static void initializeOpacity() {
     Map<String, Boolean> values = new HashMap<>();
+    Map<Material, Boolean> captured = new EnumMap<>(Material.class);
     for (Material material : Material.values())
-      if (material.isBlock()) values.put(material.getKey().getKey(), material.isOccluding());
+      if (material.isBlock()) {
+        boolean opaque = material.isOccluding();
+        values.put(material.getKey().getKey(), opaque);
+        captured.put(material, opaque);
+      }
     materials = Map.copyOf(values);
+    snapshotOpacity = Map.copyOf(captured);
     OPAQUE.clear();
     WrappedBlockState.getDefaultState(VERSION, StateTypes.STONE);
   }
@@ -62,6 +78,7 @@ final class ChunkPrivacy {
   void camera(double x, double y, double z, int range) {
     if (eyeX == x && eyeY == y && eyeZ == z && viewChunks == range) return;
     invalidate();
+    knownColumns.clear();
     eyeX = x;
     eyeY = y;
     eyeZ = z;
@@ -75,14 +92,17 @@ final class ChunkPrivacy {
 
   void clear() {
     chunks.clear();
+    knownColumns.clear();
     priority.clear();
     lastTerrain = null;
     chunkCursor = 0;
     eyeX = Double.NaN;
+    ceiling = Integer.MIN_VALUE;
   }
 
   void unload(long key) {
     chunks.remove(key);
+    knownColumns.clear();
     priority.removeIf(pos -> pos.chunkKey() == key);
     invalidate();
   }
@@ -143,9 +163,59 @@ final class ChunkPrivacy {
   }
 
   boolean visible(BlockPos pos) {
-    return inRange(pos)
-        && VoxelRay.clear(
-            eyeX, eyeY, eyeZ, pos.x() + .5, pos.y() + .5, pos.z() + .5, true, this::opaque);
+    if (!Double.isFinite(eyeX) || enclosed(pos)) return false;
+    if (ray(pos.x() + .5, pos.y() + .5, pos.z() + .5)) return true;
+    for (int dx = 0; dx < 2; dx++)
+      for (int dy = 0; dy < 2; dy++)
+        for (int dz = 0; dz < 2; dz++)
+          if (ray(
+              pos.x() + (dx == 0 ? .02 : .98),
+              pos.y() + (dy == 0 ? .02 : .98),
+              pos.z() + (dz == 0 ? .02 : .98))) return true;
+    return false;
+  }
+
+  private boolean ray(double x, double y, double z) {
+    double sx = eyeX, sy = eyeY, sz = eyeZ;
+    if (source != null && knownRectangle(x, z)) {
+      double top = Math.max(ceiling, source.ceiling()) + .001;
+      if (sy >= top && y >= top) return true;
+      if (y > top && sy < top) {
+        double t = (top - sy) / (y - sy);
+        x = sx + (x - sx) * t;
+        z = sz + (z - sz) * t;
+        y = top;
+      } else if (sy > top && y < top) {
+        double t = (sy - top) / (sy - y);
+        sx = sx + (x - sx) * t;
+        sz = sz + (z - sz) * t;
+        sy = top;
+      }
+    }
+    return VoxelRay.clear(sx, sy, sz, x, y, z, true, this::opaque);
+  }
+
+  /**
+   * A complete known rectangle proves every horizontal ray through it is known. Cache this once per
+   * destination column, not once per voxel/height/corner.
+   */
+  private boolean knownRectangle(double x, double z) {
+    if (lineSource != source) {
+      knownColumns.clear();
+      lineSource = source;
+    }
+    int cx = (int) Math.floor(x) >> 4, cz = (int) Math.floor(z) >> 4;
+    return knownColumns.computeIfAbsent(
+        BlockPos.chunkKey(cx, cz),
+        key -> {
+          int sx = (int) Math.floor(eyeX) >> 4, sz = (int) Math.floor(eyeZ) >> 4;
+          for (int xx = Math.min(sx, cx); xx <= Math.max(sx, cx); xx++)
+            for (int zz = Math.min(sz, cz); zz <= Math.max(sz, cz); zz++) {
+              long column = BlockPos.chunkKey(xx, zz);
+              if (!chunks.containsKey(column) && !source.chunks().containsKey(column)) return false;
+            }
+          return true;
+        });
   }
 
   void invalidate() {
@@ -162,6 +232,11 @@ final class ChunkPrivacy {
     if (Double.isFinite(eyeY))
       terrain.cursor = Math.clamp(((int) eyeY - minY) >> 4, 0, terrain.states.length - 1) * 4096;
     chunks.put(terrain.key(), terrain);
+    knownColumns.clear();
+    for (int section = 0; section < terrain.states.length; section++)
+      for (int i = 0; i < 4096; i++)
+        if (occlusion.test(terrain.state(section * 4096 + i)))
+          ceiling = Math.max(ceiling, minY + section * 16 + (i >> 8) + 1);
     invalidate();
     BaseChunk[] output = new BaseChunk[terrain.states.length];
     for (int section = 0; section < output.length; section++) {
@@ -170,14 +245,7 @@ final class ChunkPrivacy {
       for (int local = 0; local < 4096; local++) {
         int index = section * 4096 + local;
         BlockPos pos = terrain.position(index);
-        // Centre-only initial check is conservative. Corner exposure is recovered on the tick.
-        double dx = pos.x() + .5 - eyeX, dy = pos.y() + .5 - eyeY, dz = pos.z() + .5 - eyeZ;
-        boolean visible =
-            dx * dx + dy * dy + dz * dz <= 24 * 24
-                && inRange(pos)
-                && !enclosed(pos)
-                && VoxelRay.clear(
-                    eyeX, eyeY, eyeZ, pos.x() + .5, pos.y() + .5, pos.z() + .5, true, this::opaque);
+        boolean visible = visible(pos);
         if (visible) {
           terrain.revealed.set(index);
           terrain.lightVisible.set(index);
@@ -205,6 +273,7 @@ final class ChunkPrivacy {
     int index = t.index(pos);
     t.states[index >> 12].set(pos.x() & 15, pos.y() & 15, pos.z() & 15, state);
     t.tiles.remove(index);
+    if (occlusion.test(state)) ceiling = Math.max(ceiling, pos.y() + 1);
     // Keep the reveal bit: it represents what the client knows, not the new state.
     invalidate();
     neighbours(pos, true);
@@ -296,7 +365,7 @@ final class ChunkPrivacy {
       }
       if (t.revealed.get(index) && t.lightVisible.get(index)) continue;
       BlockPos pos = t.position(index);
-      if (!bypass && (!inRange(pos) || enclosed(pos) || !visibility.block(pos))) continue;
+      if (!bypass && (enclosed(pos) || !visibility.block(pos))) continue;
       if (!t.lightVisible.get(index)) {
         t.lightVisible.set(index);
         t.lightDirty.set((index >> 12) + 1);
@@ -380,7 +449,7 @@ final class ChunkPrivacy {
         && opaque(p.x(), p.y(), p.z() + 1);
   }
 
-  private boolean opaque(int x, int y, int z) {
+  boolean opaque(int x, int y, int z) {
     long key = BlockPos.chunkKey(x >> 4, z >> 4);
     Terrain t = lastTerrain;
     if (t == null || lastKey != key) {
@@ -388,7 +457,7 @@ final class ChunkPrivacy {
       lastKey = key;
       lastTerrain = t;
     }
-    if (t == null) return true;
+    if (t == null) return source == null || source.opaque(x, y, z);
     if (!t.contains(y)) return false;
     int id = t.states[(y - t.minY) >> 4].get(x & 15, y & 15, z & 15);
     return occlusion.test(id);

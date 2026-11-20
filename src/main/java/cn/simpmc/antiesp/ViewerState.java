@@ -6,11 +6,58 @@ import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import java.util.*;
 
-/** Mutable state uses this monitor; the connection identity is published independently. */
+/** Worker-owned mutable state, with volatile publications and a main-thread Paper claim set. */
 final class ViewerState {
+  volatile Observation observation;
+  SerialWork work;
+  volatile boolean closed;
+  volatile boolean overloaded;
+  volatile String overloadReason = "visibility task or packet failure";
+
+  void overload(String reason) {
+    overloadReason = reason;
+    overloaded = true;
+  }
+
+  final java.util.concurrent.atomic.AtomicBoolean scheduled =
+      new java.util.concurrent.atomic.AtomicBoolean();
+  final java.util.concurrent.atomic.AtomicLong pendingBytes =
+      new java.util.concurrent.atomic.AtomicLong();
+  final java.util.concurrent.ConcurrentLinkedQueue<Claim> claims =
+      new java.util.concurrent.ConcurrentLinkedQueue<>();
+  volatile Set<UUID> claimed = Set.of();
+  final Set<UUID> paperHidden = new HashSet<>(); // main thread only
+  volatile Report report = new Report(0, 0, 0, 0, 0, 0, 0, 0);
+
+  record Claim(UUID world, UUID target, boolean hide) {}
+
+  record Report(
+      int hidden,
+      int terrain,
+      int pending,
+      long blocked,
+      long restored,
+      long immediate,
+      long effects,
+      long budgetHits) {}
+
+  void publishReport() {
+    report =
+        new Report(
+            hidden.size(),
+            terrain.size(),
+            pending.size(),
+            blockedEntities + blockedBlocks,
+            restoredBlocks,
+            immediateBlocks,
+            immediateEffects,
+            blockBudgetHits);
+  }
+
+  int packetMinY, packetHeight;
   UUID world;
   volatile User connection;
-  boolean ready, bypass, awaitingWorld, overloaded;
+  boolean ready, bypass, awaitingWorld;
   int viewChunks;
   Set<UUID> allowed = Set.of();
   final Set<UUID> hidden = new HashSet<>();
@@ -67,12 +114,14 @@ final class ViewerState {
   }
 
   void queue(BlockPos pos, Update value) {
-    if (!pending.merge(pos, value, Update::merge)) overloaded = true;
+    if (!pending.merge(pos, value, Update::merge))
+      overload("pending block updates reached capacity");
     invalidateBlocks();
   }
 
   void requeue(BlockPos pos, Update value) {
-    if (!pending.merge(pos, value, Update::merge)) overloaded = true;
+    if (!pending.merge(pos, value, Update::merge))
+      overload("pending block updates reached capacity");
   }
 
   void invalidateBlocks() {

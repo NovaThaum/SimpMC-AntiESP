@@ -1,0 +1,73 @@
+package cn.simpmc.antiesp;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+
+class SerialWorkTest {
+  @Test
+  void tasksRunInConnectionOrderAndCloseStillDrainsOwnedBuffers() {
+    List<Runnable> scheduled = new ArrayList<>();
+    SerialWork work = new SerialWork(scheduled::add);
+    List<Integer> actual = new ArrayList<>();
+    assertTrue(work.submit(() -> actual.add(1)));
+    assertTrue(work.submit(() -> actual.add(2)));
+    work.close();
+    assertFalse(work.submit(() -> actual.add(3)));
+    assertEquals(1, scheduled.size());
+    scheduled.getFirst().run();
+    assertEquals(List.of(1, 2), actual);
+  }
+
+  @Test
+  void connectionQueueAndExecutorRejectionAreBounded() {
+    SerialWork work = new SerialWork(task -> {});
+    for (int i = 0; i < 8192; i++) assertTrue(work.submit(() -> {}));
+    assertFalse(work.submit(() -> {}));
+    assertFalse(
+        new SerialWork(
+                task -> {
+                  throw new RejectedExecutionException();
+                })
+            .submit(() -> {}));
+  }
+
+  @Test
+  void maintenanceCanRefreshVisibilityBetweenChunkJobsWithoutReorderingPackets() {
+    List<Runnable> scheduled = new ArrayList<>();
+    SerialWork work = new SerialWork(scheduled::add);
+    List<Integer> order = new ArrayList<>();
+    work.submit(() -> order.add(1));
+    work.submit(() -> order.add(2));
+    work.submitMaintenance(() -> order.add(0));
+    scheduled.getFirst().run();
+    assertEquals(List.of(0, 1, 2), order);
+  }
+
+  @Test
+  void workRunsOffSubmittingThread() throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      SerialWork work = new SerialWork(pool);
+      Thread caller = Thread.currentThread();
+      CountDownLatch complete = new CountDownLatch(1);
+      List<Integer> actual = Collections.synchronizedList(new ArrayList<>());
+      for (int i = 0; i < 100; i++) {
+        int value = i;
+        assertTrue(
+            work.submit(
+                () -> {
+                  assertNotSame(caller, Thread.currentThread());
+                  actual.add(value);
+                }));
+      }
+      assertTrue(work.submit(complete::countDown));
+      assertTrue(complete.await(5, TimeUnit.SECONDS));
+      assertEquals(java.util.stream.IntStream.range(0, 100).boxed().toList(), actual);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+}

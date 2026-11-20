@@ -5,19 +5,17 @@ import cn.simpmc.antiesp.core.EntityPolicy;
 import com.github.retrooper.packetevents.event.*;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.util.Vector3i;
+import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.server.*;
 import java.util.*;
 import java.util.logging.Level;
-import org.bukkit.Bukkit;
-import org.bukkit.Location;
-import org.bukkit.entity.Player;
 
-/** Packet callbacks use only immutable settings and synchronized per-connection state. */
+/** Callbacks retain owned input; all mutable visibility state belongs to the serial worker. */
 final class PacketFilter extends PacketListenerAbstract {
   private final AntiEspPlugin plugin;
 
   PacketFilter(AntiEspPlugin plugin) {
-    super(PacketListenerPriority.HIGHEST);
+    super(PacketListenerPriority.MONITOR);
     this.plugin = plugin;
   }
 
@@ -30,105 +28,212 @@ final class PacketFilter extends PacketListenerAbstract {
   public void onUserDisconnect(UserDisconnectEvent e) {
     if (e.getUser().getUUID() != null)
       plugin.viewers.computeIfPresent(
-          e.getUser().getUUID(), (id, s) -> s.connection == e.getUser() ? null : s);
+          e.getUser().getUUID(),
+          (id, s) -> {
+            if (s.connection != e.getUser()) return s;
+            s.closed = true;
+            if (s.work != null) s.work.close();
+            return null;
+          });
   }
 
   @Override
   public void onPacketSend(PacketSendEvent e) {
-    if (e.isCancelled() || e.getUser() == null) return;
-    UUID viewer = e.getUser().getUUID();
-    if (viewer == null) return;
-    if (!(e.getPacketType() instanceof PacketType.Play.Server)) return;
-    ViewerState s = plugin.connection(e.getUser());
-    synchronized (s) {
-      try {
-        var type = e.getPacketType();
-        if (type == PacketType.Play.Server.PLAYER_INFO_UPDATE
-            && plugin.skins() != null
-            && plugin.skins().enabled()) {
-          if (plugin.skins().rewrite(new WrapperPlayServerPlayerInfoUpdate(e)))
-            e.markForReEncode(true);
-          return;
-        }
-        if (type == PacketType.Play.Server.RESPAWN) {
-          s.resetDimension();
-          return;
-        }
-        if (type == PacketType.Play.Server.PARTICLE) {
-          var particle = new WrapperPlayServerParticle(e);
-          var position = particle.getPosition();
-          var spread = particle.getOffset();
-          if (s.world != null
-              && plugin.entities.particleMayBelongToHidden(
-                  viewer,
-                  s.world,
-                  position.x,
-                  position.y,
-                  position.z,
-                  spread.x * 3.0,
-                  spread.y * 3.0,
-                  spread.z * 3.0,
-                  s.packetInvisible)) {
-            e.setCancelled(true);
-            s.blockedEntities++;
-            return;
-          }
-        }
-        if (type == PacketType.Play.Server.UNLOAD_CHUNK) {
-          var p = new WrapperPlayServerUnloadChunk(e);
-          long key = BlockPos.chunkKey(p.getChunkX(), p.getChunkZ());
-          s.pending.removeChunk(key);
-          s.terrain.unload(key);
-          s.invalidateBlocks();
-          s.effects.removeIf(f -> f.pos().chunkKey() == key);
-          return;
-        }
-        Settings config = plugin.settings;
-        if (config.waypoints() && !s.bypass && type == PacketType.Play.Server.WAYPOINT) {
+    if (e.isCancelled()
+        || e.getUser() == null
+        || e.getUser().getUUID() == null
+        || !(e.getPacketType() instanceof PacketType.Play.Server)) return;
+    // Keepalive has no world/entity data and must not wait behind large chunk jobs.
+    if (e.getPacketType() == PacketType.Play.Server.KEEP_ALIVE
+        || e.getPacketType() == PacketType.Play.Server.DISCONNECT) return;
+    ViewerState c = plugin.connection(e.getUser());
+    // Chunk data belongs to the observation position when the server enqueued it.
+    // A later teleport must not make queued columns ray-trace from the other end
+    // of the world or mix the new world's snapshots into the old world stream.
+    Observation queuedFrame = c.observation;
+    int packetMinY = e.getUser().getMinWorldHeight(),
+        packetHeight = e.getUser().getTotalWorldHeight();
+    PacketSendEvent copy = e.clone();
+    // Preserve modifications made by earlier packet listeners, including changes that
+    // PacketEvents has not serialized yet. The queue must own its buffer independently.
+    if (e.needsReEncode() && e.getLastUsedWrapper() != null) {
+      PacketWrapper<?> previous = e.getLastUsedWrapper();
+      synchronized (previous.bufferLock) {
+        Object old = previous.buffer;
+        Object owned =
+            com.github.retrooper.packetevents.netty.buffer.UnpooledByteBufAllocationHelper.buffer();
+        try {
+          previous.buffer = owned;
+          previous.write();
+          copy.cleanUp();
+          copy.setByteBuf(owned);
+        } catch (Throwable error) {
+          com.github.retrooper.packetevents.netty.buffer.ByteBufHelper.release(owned);
+          copy.cleanUp();
+          c.overloaded = true;
           e.setCancelled(true);
-          s.blockedEntities++;
           return;
+        } finally {
+          previous.buffer = old;
         }
-        if (hiddenEntity(e, s, viewer)) {
-          e.setCancelled(true);
-          s.blockedEntities++;
-          return;
-        }
-        if (config.blocks() && !s.bypass || isEffect(type)) blocks(e, s, config);
-      } catch (Exception ex) {
-        // Unknown codec failures cannot safely pass potentially private data through.
-        e.setCancelled(true);
-        s.overloaded = true;
-        plugin
-            .getLogger()
-            .log(
-                Level.SEVERE,
-                "Packet protection failed for "
-                    + viewer
-                    + " / "
-                    + e.getPacketType()
-                    + "; disconnecting to resynchronize",
-                ex);
       }
+    }
+    int reader =
+        com.github.retrooper.packetevents.netty.buffer.ByteBufHelper.readerIndex(copy.getByteBuf());
+    e.setCancelled(true);
+    int bytes =
+        com.github.retrooper.packetevents.netty.buffer.ByteBufHelper.readableBytes(
+            copy.getByteBuf());
+    if (c.pendingBytes.addAndGet(bytes) > 32L * 1024 * 1024) {
+      c.pendingBytes.addAndGet(-bytes);
+      copy.cleanUp();
+      c.overload("retained packet data exceeded 32 MiB");
+      return;
+    }
+    if (!c.work.submit(
+        () -> {
+          try {
+            if (c.closed || c.overloaded) return;
+            if (c.observation == null
+                && copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA) {
+              long end = System.nanoTime() + 2_000_000_000L;
+              while (c.observation == null && !c.closed && System.nanoTime() < end)
+                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+              if (c.observation == null) throw new IllegalStateException("No observer snapshot");
+            }
+            boolean chunk = copy.getPacketType() == PacketType.Play.Server.CHUNK_DATA;
+            Observation latest = c.observation;
+            // A subsequent dimension change makes queued old-world columns obsolete.
+            // Drop them before the expensive scan; the ordered respawn clears the client.
+            if (chunk
+                && queuedFrame != null
+                && latest != null
+                && !queuedFrame.world().equals(latest.world())) return;
+            var frame = chunk && queuedFrame != null ? queuedFrame : latest;
+            if (frame != null
+                && (chunk
+                    || c.world == null
+                    || c.world.equals(frame.world())
+                    || copy.getPacketType() == PacketType.Play.Server.RESPAWN)) {
+              plugin.prepare(c, frame);
+            }
+            c.packetMinY = packetMinY;
+            c.packetHeight = packetHeight;
+            process(copy, c, copy.getUser().getUUID());
+            if (!copy.isCancelled() && !c.closed && !c.overloaded) {
+              if (copy.getLastUsedWrapper() != null) {
+                // The decoded wrapper still points at the retained event buffer. Sending
+                // it would hand that buffer to Netty, then cleanUp() would release it
+                // before the event loop consumes it. Encode into a separately owned buffer.
+                PacketWrapper<?> outgoing = copy.getLastUsedWrapper();
+                outgoing.buffer = null;
+                copy.getUser().sendPacketSilently(outgoing);
+              } else {
+                com.github.retrooper.packetevents.netty.buffer.ByteBufHelper.readerIndex(
+                    copy.getByteBuf(), reader);
+                copy.getUser().sendPacketSilently(copy.getFullBufferClone());
+              }
+            }
+          } catch (Throwable error) {
+            c.overloaded = true;
+            plugin.getLogger().log(Level.SEVERE, "Async packet protection failure", error);
+          } finally {
+            copy.cleanUp();
+            c.pendingBytes.addAndGet(-bytes);
+          }
+        })) {
+      copy.cleanUp();
+      c.pendingBytes.addAndGet(-bytes);
+      c.overload("packet task queue reached capacity or executor rejected work");
+    }
+  }
+
+  private void process(PacketSendEvent e, ViewerState s, UUID viewer) {
+    try {
+      var type = e.getPacketType();
+      if (type == PacketType.Play.Server.PLAYER_INFO_UPDATE
+          && plugin.skins() != null
+          && plugin.skins().enabled()) {
+        if (plugin.skins().rewrite(new WrapperPlayServerPlayerInfoUpdate(e)))
+          e.markForReEncode(true);
+        return;
+      }
+      if (type == PacketType.Play.Server.RESPAWN) {
+        s.resetDimension();
+        return;
+      }
+      if (type == PacketType.Play.Server.PARTICLE) {
+        var particle = new WrapperPlayServerParticle(e);
+        var position = particle.getPosition();
+        var spread = particle.getOffset();
+        if (s.world != null
+            && plugin.entities.particleMayBelongToHidden(
+                viewer,
+                s.world,
+                position.x,
+                position.y,
+                position.z,
+                spread.x * 3.0,
+                spread.y * 3.0,
+                spread.z * 3.0,
+                s.packetInvisible)) {
+          e.setCancelled(true);
+          s.blockedEntities++;
+          return;
+        }
+      }
+      if (type == PacketType.Play.Server.UNLOAD_CHUNK) {
+        var p = new WrapperPlayServerUnloadChunk(e);
+        long key = BlockPos.chunkKey(p.getChunkX(), p.getChunkZ());
+        s.pending.removeChunk(key);
+        s.terrain.unload(key);
+        s.invalidateBlocks();
+        s.effects.removeIf(f -> f.pos().chunkKey() == key);
+        return;
+      }
+      Settings config = plugin.settings;
+      if (config.waypoints() && !s.bypass && type == PacketType.Play.Server.WAYPOINT) {
+        e.setCancelled(true);
+        s.blockedEntities++;
+        return;
+      }
+      if (hiddenEntity(e, s, viewer)) {
+        e.setCancelled(true);
+        s.blockedEntities++;
+        return;
+      }
+      if (config.blocks() && !s.bypass || isEffect(type)) blocks(e, s, config);
+    } catch (Exception ex) {
+      // Unknown codec failures cannot safely pass potentially private data through.
+      e.setCancelled(true);
+      s.overloaded = true;
+      plugin
+          .getLogger()
+          .log(
+              Level.SEVERE,
+              "Packet protection failed for "
+                  + viewer
+                  + " / "
+                  + e.getPacketType()
+                  + "; disconnecting to resynchronize",
+              ex);
     }
   }
 
   private boolean hidden(ViewerState s, UUID viewer, int id) {
     VirtualPresentation virtual = s.virtual.get(id);
     if (virtual != null) {
-      if (!s.bypass
-          && plugin.settings.entities()
-          && s.terrain.size() > 0
-          && !s.terrain.visible(virtual.position())) virtual.hide(s.connection);
+      if (!virtual.approved) return true;
+      if (!s.bypass && plugin.settings.entities() && !s.terrain.visible(virtual.position()))
+        virtual.hide(s.connection);
       return !virtual.sent;
     }
     EntityIndex.Info info = plugin.entities.byId.get(id);
     UUID target = info != null ? info.uuid() : s.knownEntities.get(id);
     if (viewer.equals(target)) return false;
     if (s.packetInvisible.contains(id)) return true;
-    if (info == null) return target != null && s.suppressedSpawns.contains(target);
-    return info.forcedHidden()
-        || plugin.settings.entities() && !s.bypass && !s.allowed.contains(target);
+    if (info == null) return id >= 0;
+    return info.forcedHidden() || plugin.settings.entities() && !s.bypass && !plugin.visible(s, id);
   }
 
   private boolean hiddenEntity(PacketSendEvent e, ViewerState s, UUID viewer) {
@@ -155,10 +260,12 @@ final class PacketFilter extends PacketListenerAbstract {
       boolean packetOnlyPresentation =
           info == null
               && (EntityPolicy.safeUnknownPresentation(p.getEntityType())
-                  || EntityPolicy.armorStand(p.getEntityType())
-                      && plugin.decentHologram(p.getEntityId()));
+                  || EntityPolicy.armorStand(p.getEntityType()));
       if (packetOnlyPresentation) {
         VirtualPresentation virtual = new VirtualPresentation(p);
+        virtual.approved =
+            EntityPolicy.safeUnknownPresentation(p.getEntityType())
+                || plugin.decentHologram(p.getEntityId());
         if (s.virtual.size() >= 4096 && !s.virtual.containsKey(p.getEntityId())) {
           s.overloaded = true;
           return true;
@@ -166,7 +273,8 @@ final class PacketFilter extends PacketListenerAbstract {
         s.virtual.put(p.getEntityId(), virtual);
         s.presentationEntities.add(p.getEntityId());
         virtual.sent =
-            s.ready
+            virtual.approved
+                && s.ready
                 && !s.awaitingWorld
                 && (s.bypass
                     || !plugin.settings.entities()
@@ -298,15 +406,15 @@ final class PacketFilter extends PacketListenerAbstract {
     var t = e.getPacketType();
     if (isEffect(t) && (!config.blocks() || s.bypass)) return;
     if (t == PacketType.Play.Server.CHUNK_DATA) {
-      var p = new WrapperPlayServerChunkData(e);
+      var p = new CapturedChunkPacket(e, s.packetHeight);
       long key = BlockPos.chunkKey(p.getColumn().getX(), p.getColumn().getZ());
       if (!s.terrain.contains(key) && s.terrain.size() >= config.terrainLimit()) {
-        s.overloaded = true;
+        s.overload("terrain snapshot count reached " + config.terrainLimit());
         cancel(e, s);
         return;
       }
       s.pending.removeChunk(key);
-      p.setColumn(s.terrain.mask(p.getColumn(), e.getUser().getMinWorldHeight()));
+      p.setColumn(s.terrain.mask(p.getColumn(), s.packetMinY));
       s.terrain.light(p.getColumn().getX(), p.getColumn().getZ(), p.getLightData());
       p.setLightData(s.terrain.filteredLight(p.getColumn().getX(), p.getColumn().getZ()));
       e.markForReEncode(true);
@@ -324,6 +432,7 @@ final class PacketFilter extends PacketListenerAbstract {
     } else if (t == PacketType.Play.Server.BLOCK_CHANGE) {
       var p = new WrapperPlayServerBlockChange(e);
       BlockPos position = pos(p.getBlockPosition());
+      plugin.changed(s.world, position.chunkKey());
       s.terrain.block(position, p.getBlockId());
       if (immediatelyVisible(e, s, List.of(position))) {
         s.pending.remove(position);
@@ -343,8 +452,10 @@ final class PacketFilter extends PacketListenerAbstract {
       List<BlockPos> positions = new ArrayList<>(blocks.length);
       for (var block : blocks)
         positions.add(new BlockPos(block.getX(), block.getY(), block.getZ()));
-      for (int i = 0; i < blocks.length; i++)
+      for (int i = 0; i < blocks.length; i++) {
+        plugin.changed(s.world, positions.get(i).chunkKey());
         s.terrain.block(positions.get(i), blocks[i].getBlockId());
+      }
       boolean allVisible =
           !positions.isEmpty() && positions.size() <= 4 && immediatelyVisible(e, s, positions);
       List<WrapperPlayServerMultiBlockChange.EncodedBlock> immediate = new ArrayList<>();
@@ -456,27 +567,40 @@ final class PacketFilter extends PacketListenerAbstract {
 
   private boolean immediatelyVisible(
       PacketSendEvent event, ViewerState state, List<BlockPos> positions) {
-    if (!Bukkit.isPrimaryThread() || !state.ready || state.awaitingWorld) return false;
-    Player viewer = Bukkit.getPlayer(event.getUser().getUUID());
-    if (viewer == null || !viewer.isOnline() || !viewer.getWorld().getUID().equals(state.world))
-      return false;
-    long currentTick = plugin.tick;
-    if (state.immediateCheckTick != currentTick) {
-      state.immediateCheckTick = currentTick;
-      state.immediateChecks = 0;
-    }
-    if (state.immediateChecks + positions.size() > 16) return false;
-    Location eye = viewer.getEyeLocation();
-    for (BlockPos position : positions) {
-      double dx = eye.getX() - (position.x() + .5);
-      double dy = eye.getY() - (position.y() + .5);
-      double dz = eye.getZ() - (position.z() + .5);
-      if (dx * dx + dy * dy + dz * dz > 100) return false;
-    }
-    state.immediateChecks += positions.size();
-    Visibility visibility = new Visibility(viewer);
-    for (BlockPos position : positions) if (!visibility.block(position)) return false;
+    if (!state.ready
+        || state.awaitingWorld
+        || state.observation == null
+        || !state.observation.world().equals(state.world)) return false;
+    plugin.prepare(state, state.observation);
+    for (BlockPos position : positions) if (!state.terrain.visible(position)) return false;
     return true;
+  }
+
+  /**
+   * PacketEvents normally consults mutable User world height while decoding. Capture it at enqueue
+   * so a later respawn cannot change an older chunk's layout.
+   */
+  static final class CapturedChunkPacket extends WrapperPlayServerChunkData {
+    CapturedChunkPacket(PacketSendEvent event, int height) {
+      super((com.github.retrooper.packetevents.protocol.world.chunk.Column) null);
+      serverVersion = event.getServerVersion();
+      clientVersion = event.getUser().getClientVersion();
+      var original = event.getUser();
+      user =
+          new com.github.retrooper.packetevents.protocol.player.User(
+              original.getChannel(),
+              original.getConnectionState(),
+              clientVersion,
+              original.getProfile()) {
+            @Override
+            public int getTotalWorldHeight() {
+              return height;
+            }
+          };
+      registries = original;
+      buffer = event.getByteBuf();
+      readEvent(event);
+    }
   }
 
   private static boolean isEffect(

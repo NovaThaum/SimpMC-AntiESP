@@ -13,14 +13,14 @@ public final class DurationSamples {
     nanos = new long[capacity];
   }
 
-  public void add(long elapsedNanos) {
+  public synchronized void add(long elapsedNanos) {
     nanos[next] = Math.max(0, elapsedNanos);
     next = (next + 1) % nanos.length;
     size = Math.min(size + 1, nanos.length);
     totalCount++;
   }
 
-  public Snapshot snapshot() {
+  public synchronized Snapshot snapshot() {
     if (size == 0) return new Snapshot(totalCount, 0, 0, 0, 0);
     long[] sorted = Arrays.copyOf(nanos, size);
     Arrays.sort(sorted);

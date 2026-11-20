@@ -6,3 +6,5 @@
 /test-server/
 /.idea/
 *.iml
+
+/legacy-1.8/target/

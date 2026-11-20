@@ -26,6 +26,83 @@ import org.bukkit.World;
 import org.junit.jupiter.api.*;
 
 class ChunkPrivacyTest {
+  @Test
+  void firstChunkDoesNotUseTwentyFourBlockRadiusForVisibleAir() {
+    ChunkPrivacy privacy = new ChunkPrivacy(value -> value != 0);
+    privacy.camera(1.5, 1.62, 1.5, 3);
+    BaseChunk section = new Chunk_v1_18(VERSION);
+    section.set(0, 0, 0, 0);
+    // Same column, 30 blocks above the eye: inside view range and unobstructed.
+    BaseChunk upper = new Chunk_v1_18(VERSION);
+    upper.set(0, 0, 0, 0);
+    Column masked =
+        privacy.mask(
+            new Column(0, 0, true, new BaseChunk[] {section, upper}, new TileEntity[0]), 0);
+    assertEquals(0, masked.getChunks()[1].getBlockId(1, 15, 1));
+  }
+
+  @Test
+  void capturedBoundsUseTheSameWorkerOcclusionForPlayersMobsAndSmallItems() {
+    ChunkPrivacy terrain = privacy();
+    terrain.mask(column(), 0);
+    Observation frame =
+        new Observation(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            1.5,
+            1.62,
+            1.5,
+            3,
+            0,
+            256,
+            16,
+            false,
+            1,
+            Map.of(),
+            Map.of());
+    Visibility visibility = new Visibility(frame, terrain);
+    UUID target = UUID.randomUUID();
+    var behind = new Observation.Target(2, target, 8.2, 1, 1.2, 8.8, 2.8, 1.8, false);
+    var item = new Observation.Target(3, target, 8.4, 1, 1.4, 8.6, 1.25, 1.6, false);
+    assertFalse(visibility.entity(behind));
+    assertFalse(visibility.entity(item));
+    for (int y = 0; y < 16; y++)
+      for (int z = 0; z < 16; z++) terrain.block(new BlockPos(4, y, z), 0);
+    terrain.block(new BlockPos(2, 1, 1), 0);
+    assertTrue(visibility.entity(behind));
+    assertTrue(visibility.entity(item));
+    assertFalse(visibility.entity(new Observation.Target(4, target, 100, 1, 1, 101, 3, 2, false)));
+  }
+
+  @Test
+  void clippedSkyRaysAgreeWithFullTraversalAtWallsAndCorners() {
+    ChunkPrivacy optimized = privacy(), baseline = privacy();
+    optimized.mask(column(), 0);
+    baseline.mask(column(), 0);
+    optimized.source =
+        new Observation(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            1.5,
+            1.62,
+            1.5,
+            3,
+            0,
+            256,
+            16,
+            false,
+            1,
+            Map.of(),
+            Map.of());
+    for (int x = 0; x < 16; x += 3)
+      for (int z = 0; z < 16; z += 3)
+        for (int y = 0; y < 96; y += 7)
+          assertEquals(
+              baseline.visible(new BlockPos(x, y, z)),
+              optimized.visible(new BlockPos(x, y, z)),
+              "at " + x + "," + y + "," + z);
+  }
+
   private static PacketEventsAPI<?> previous;
   private static final ClientVersion VERSION = ClientVersion.V_1_21_11;
 

@@ -15,6 +15,7 @@ final class VirtualPresentation {
   final Map<Integer, EntityData<?>> metadata = new TreeMap<>();
   WrapperPlayServerEntityEquipment equipment;
   boolean sent;
+  boolean approved = true;
 
   VirtualPresentation(WrapperPlayServerSpawnEntity packet) {
     var p = packet.getPosition();
